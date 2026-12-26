@@ -3,10 +3,12 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -175,7 +177,7 @@ func TestSearchByCreation(t *testing.T) {
 	root := c.create(t, "data", nil)
 	child := c.create(t, "data", root)
 	missing := c.create(t, "data", root)
-	if _, err := a.db.Exec(t.Context(), `UPDATE pages SET created_at=CASE WHEN id=$1 THEN '2020-02-29'::date END WHERE id IN ($1,$2)`, child, missing); err != nil {
+	if _, err := a.db.Exec(t.Context(), `UPDATE pages SET created_at=CASE WHEN id=$1 THEN TIMESTAMPTZ '2020-02-29 00:00:00+00' END WHERE id IN ($1,$2)`, child, missing); err != nil {
 		t.Fatal(err)
 	}
 	const base = "search?q=data&from=2020-02-29T00:00:00Z&until=2020-03-01T00:00:00Z"
@@ -189,4 +191,70 @@ func TestSearchByCreation(t *testing.T) {
 	}
 	c.call(t, "GET", base+"&dateField=other", nil, 400)
 	c.call(t, "GET", "pages", nil, 200)
+}
+
+func TestSearchLocalDateBoundary(t *testing.T) {
+	a := testApp(t)
+	// Seed independent UTC instants. The client sends consecutive local
+	// midnights, which span 23 or 25 hours on the New York transition days.
+	for _, tc := range []struct{ zone, day, startUTC, endUTC string }{
+		{"Asia/Shanghai", "2020-02-29", "2020-02-28T16:00:00Z", "2020-02-29T16:00:00Z"},
+		{"America/New_York", "2024-03-10", "2024-03-10T05:00:00Z", "2024-03-11T04:00:00Z"},
+		{"America/New_York", "2024-11-03", "2024-11-03T04:00:00Z", "2024-11-04T05:00:00Z"},
+	} {
+		t.Run(tc.zone+"/"+tc.day, func(t *testing.T) {
+			loc, err := time.LoadLocation(tc.zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			from, err := time.ParseInLocation(time.DateOnly, tc.day, loc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := url.Values{
+				"dateField": {"created"},
+				"from":      {from.Format(time.RFC3339)},
+				"until":     {from.AddDate(0, 0, 1).Format(time.RFC3339)},
+			}
+
+			c := newPagesClient(t, a)
+			page := func(parent, created any) string {
+				t.Helper()
+				id := c.create(t, "data", parent)
+				if _, err := a.db.Exec(t.Context(), "UPDATE pages SET created_at=$1 WHERE id=$2", created, id); err != nil {
+					t.Fatal(err)
+				}
+				return id
+			}
+			start, err := time.Parse(time.RFC3339, tc.startUTC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			end, err := time.Parse(time.RFC3339, tc.endUTC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := page(nil, start)
+			page(root, start.Add(-time.Microsecond))
+			last := page(root, end.Add(-time.Microsecond))
+			page(root, end)
+			page(root, nil)
+			outside := page(nil, start.Add(time.Hour))
+
+			check := func(want ...string) {
+				t.Helper()
+				hits := parsePageResult[[]searchHit](t, c.call(t, "GET", "search?"+q.Encode(), nil, 200))
+				var got []string
+				for _, h := range hits {
+					got = append(got, h.PageID)
+				}
+				if !slices.Equal(got, want) {
+					t.Fatalf("root=%q: got %v, want %v", q.Get("root"), got, want)
+				}
+			}
+			check(last, outside, root)
+			q.Set("root", root)
+			check(last, root)
+		})
+	}
 }
