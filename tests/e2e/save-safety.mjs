@@ -495,3 +495,64 @@ test('离线存储空间恢复后可手动补存最后一笔，无需再输入',
   await page.locator('.ws-status').getByText('已保存到服务器', { exact: true }).waitFor()
   await server(['原文末笔'], 2)
 })
+
+for (const status of [400, 413]) {
+  test('补丁改全文时检查点失败，阻止发送且丢失回执后重放同一请求 ' + status, async t => {
+    const { page, button, id, path, append, server, saved, ready } = await fixture(t, '甲', '乙')
+    await page.evaluate(id => {
+      const put = IDBObjectStore.prototype.put
+      window.rejectedKeys = []
+      window.quotaFull = true
+      IDBObjectStore.prototype.put = function(value, key) {
+        if (window.quotaFull && String(key).includes('/draft/' + id + '/') && value.pending && !value.pending.patch) {
+          window.rejectedKeys.push(value.pending.key)
+          throw new DOMException('配额已满', 'QuotaExceededError')
+        }
+        return put.call(this, value, key)
+      }
+    }, id)
+    const fullPuts = []
+    const url = '**/api/' + path + '/content'
+    const first = Promise.withResolvers()
+    await page.route(url, async route => {
+      const body = route.request().postDataJSON()
+      if (body.patch) return route.continue()
+      fullPuts.push(body)
+      if (fullPuts.length > 1) return route.continue()
+      const response = await route.fetch()
+      assert.equal(response.status(), 200)
+      await route.abort('failed')
+    })
+    await page.route(url, route => first.resolve(route), { times: 1 })
+    await append('改')
+    const held = await first.promise
+    const patch = held.request().postDataJSON()
+    assert.ok(patch.patch)
+    await append('新增')
+    await held.fulfill({status, json:{message:'旧服务拒绝补丁'}})
+    await button('重试保存').waitFor()
+    assert.equal(fullPuts.length, 0)
+    await server(['甲', '乙'], 1)
+    assert.equal(await downloadText(page), '甲改新增')
+    await button('重试保存').click()
+    await page.waitForFunction(() => window.rejectedKeys.length >= 2)
+    await button('重试保存').waitFor()
+    assert.equal(fullPuts.length, 0)
+    const rejected = await page.evaluate(() => {
+      window.quotaFull = false
+      return window.rejectedKeys
+    })
+    assert.notEqual(rejected[0], patch.key)
+    assert.equal(new Set(rejected).size, 1)
+    await Promise.all([page.waitForEvent('requestfailed', r => r.url().endsWith('/content')), button('重试保存').click()])
+    await button('重试保存').waitFor()
+    assert.equal(fullPuts[0].key, rejected[0])
+    await server(['甲改', '乙'], 2)
+    // Rehydrate both the failed attempt and the newer edit from IndexedDB.
+    await page.reload()
+    await ready()
+    await saved()
+    assert.deepEqual(fullPuts[1], fullPuts[0])
+    await server(['甲改新增', '乙'], 3)
+  })
+}

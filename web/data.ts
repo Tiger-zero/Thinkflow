@@ -245,6 +245,7 @@ export class Writer {
   conflict?: Conflict
   error = ''
   saving = false
+  private checkpointRequired?: Pending
   private timer?: ReturnType<typeof setTimeout>
   private stopped = false
   private writes = Promise.resolve()
@@ -360,7 +361,7 @@ export class Writer {
     // checkpoint after any failed write, even when later edits were already queued.
     // Capture the queued edit, never the possibly newer seq at completion.
     const seq = this.seq
-    this.writes = this.writes.then(async () => {
+    const result = this.writes.then(async () => {
       try {
         await store(this.storageFailed && fallback ? [[this.key, fallback]] : entries)
         this.localSeq = seq
@@ -368,12 +369,19 @@ export class Writer {
           this.storageFailed = false
           this.notify()
         }
+        return true
       } catch {
         this.storageFailed = true
         this.notify()
+        return false
       }
     })
-    return this.writes
+    this.writes = result.then(() => {})
+    return result
+  }
+  private persistAttempt(request: Pending): Promise<boolean> {
+    // Newer keystrokes belong to the recovery draft, never to this request.
+    return this.write([[this.key, { ...this.draft(), pending: request }]])
   }
   retryLocal() {
     if (!this.stopped && this.hasUnprotectedEdits) void this.write([[this.key, this.draft()]])
@@ -412,6 +420,7 @@ export class Writer {
     this.baseInstanceId = latest.instanceId
     this.page = { ...this.page, ...latest, outline: undefined }
     this.pending = undefined
+    this.checkpointRequired = undefined
     this.conflict = undefined
     this.error = ''
     this.initial = doc
@@ -421,7 +430,7 @@ export class Writer {
   }
   schedule(delay = 650) {
     clearTimeout(this.timer)
-    if (!this.stopped && !this.page.live && !this.paused && this.dirty && !this.conflict) this.timer = setTimeout(() => void this.flush(), delay)
+    if (!this.stopped && !this.page.live && !this.paused && this.dirty && !this.conflict && !this.checkpointRequired) this.timer = setTimeout(() => void this.flush(), delay)
   }
   private get unknownBaseline() {
     return !this.baseInstanceId || this.baseInstanceId !== this.page.instanceId ||
@@ -468,7 +477,15 @@ export class Writer {
       for (;;) {
         // Persist both the recovery snapshot and the exact attempt. A lost
         // acknowledgement must retry the same key, payload and baseline.
-        await this.write([[this.key, this.draft()]])
+        const persisted = await this.persistAttempt(request)
+        if (this.checkpointRequired === request) {
+          if (!persisted) {
+            clearTimeout(this.timer)
+            this.error = '全文保存请求未写入本机，请释放存储空间后重试。'
+            return
+          }
+          this.checkpointRequired = undefined
+        }
         if (this.paused || this.stopped) return
         this.notify()
         const body = request.patch ? { ...request, doc: undefined } : request
@@ -480,6 +497,7 @@ export class Writer {
           // The full snapshot has a different hash. Journal it with its own
           // key before retrying, keeping any newer keystrokes in this.doc.
           request = this.pending = { ...request, patch: undefined, key: uuid() }
+          this.checkpointRequired = request
         }
       }
       if (result?.version !== request.baseVersion + 1) throw new Error('保存响应缺少正确的版本号')
