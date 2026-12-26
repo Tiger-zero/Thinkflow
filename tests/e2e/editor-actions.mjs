@@ -111,15 +111,20 @@ try {
     if(attempts.length===1)return route.abort('failed')
     return route.fulfill({response:result})
   })
-  await editor.locator(':scope>p').last().click()
-  await tab.keyboard.press('End')
-  await tab.keyboard.press('Enter')
-  await command('/page')
-  await dialog.getByLabel('子页面名称').fill(copied)
-  await dialog.getByLabel('页面模板').selectOption('page')
-  await dialog.getByLabel('来源页面').selectOption(template)
-  await btn('创建并插入',dialog).click()
-  await dialog.getByRole('alert').waitFor()
+  async function loseReceipt(name) {
+    attempts.length=0
+    reads=0
+    await editor.locator(':scope>p').last().click()
+    await tab.keyboard.press('End')
+    await tab.keyboard.press('Enter')
+    await command('/page')
+    await dialog.getByLabel('子页面名称').fill(name)
+    await dialog.getByLabel('页面模板').selectOption('page')
+    await dialog.getByLabel('来源页面').selectOption(template)
+    await btn('创建并插入',dialog).click()
+    await dialog.getByRole('alert').waitFor()
+  }
+  await loseReceipt(copied)
   assert.equal(attempts[0].path,enabled?'/api/pages/from-template':'/api/pages')
   assert(await dialog.getByLabel('来源页面').isDisabled())
   assert(await dialog.getByLabel('子页面名称').isDisabled())
@@ -142,6 +147,29 @@ try {
   await editor.locator('a[href="/p/'+copies[0].id+'"]').waitFor()
   assert.equal((await api('pages/'+copies[0].id)).doc.content[0].type,'tableOfContents')
   console.log('PASS 编辑器内复制已有页面，重试沿用原请求，插入唯一子页链接')
+
+  // A mode change on another device triggers a fresh parent read and a new editor.
+  // Simulate the polling response even on test servers without collaboration.
+  const interrupted='切换协作'+key
+  await loseReceipt(interrupted)
+  await tab.locator('.ws-status:not(.saving)').filter({hasText:'已保存到服务器'}).waitFor()
+  await tab.route('**/api/pages/'+source+'/share',async route=>{
+    const response=await route.fetch()
+    await route.fulfill({response,json:{...await response.json(),live:true}})
+  },{times:1})
+  await tab.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await btn('重试创建',dialog).waitFor()
+  assert.equal(await dialog.getByLabel('页面名称').inputValue(),interrupted)
+  assert.equal(attempts.length,1)
+  await btn('重试创建',dialog).click()
+  await dialog.waitFor({state:'hidden'})
+  assert.equal(attempts.length,2)
+  assert.deepEqual(attempts[0],attempts[1])
+  const restored=(await api('pages')).filter(p=>p.parentId===source && p.title===interrupted)
+  assert.equal(restored.length,1)
+  assert.equal(new URL(tab.url()).pathname,'/p/'+restored[0].id)
+  assert(!JSON.stringify((await api('pages/'+source)).doc).includes(restored[0].id))
+  console.log('PASS 父页自动重载后核对原子页请求，只打开副本，不插入过期链接')
   assert.deepEqual(errors,[])
 } finally {
   for (const id of ids.reverse()) await tab.request.delete('/api/pages/'+id)

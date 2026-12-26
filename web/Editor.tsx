@@ -14,6 +14,7 @@ import { HighlightTools } from './editor/HighlightTools'
 import { useBlockRange } from './editor/useBlockRange'
 import { listFolding, revealList } from './editor/foldLists'
 import { PageActions, type CreateChild, type PageAction } from './editor/PageActions'
+import type { TemplateAttempt } from './templateRequest'
 import { canConvert, commitBlock, convertBlock, splitDistinctCells } from './editor/blockActions'
 import { PageDetails, useEditProtection } from './editor/PageDetails'
 import { Icon as WorkspaceIcon } from './icons'
@@ -43,6 +44,7 @@ function posterText(node:PMNode, from=0, to=node.content.size) {
 
 interface Props {
   title: string, onHelp: () => void,
+  recoverChild: (attempt: TemplateAttempt) => void,
   createChild?: CreateChild, openTool?: (tool: 'search'|'graph'|'mindmap'|'present') => void,
   userId: string, pageId: string, pages: Page[], subpages: {id:string, title:string}[], onOpenPage: (id:string, block?:string) => void,
   onReference: (id:string, block?:string) => void, onGraph: () => void,
@@ -1046,7 +1048,7 @@ function Editor(props: Props & { ready:boolean; extensions:LiveSession['extensio
     }}/>}
     <input ref={uploader} type="file" hidden multiple aria-label="选择上传文件" onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value='';void queueFiles(files,uploadAt.current??editor?.state.selection.from??1,fileKind.current)}}/>
     {pageAction && editor && (!readOnly || pageAction.kind === 'child') && <PageActions editor={editor} request={pageAction} pages={pages}
-      parent={props.pageId} create={readOnly ? undefined : props.createChild} close={()=>{
+      parent={props.pageId} create={readOnly ? undefined : props.createChild} recoverChild={props.recoverChild} close={()=>{
         setPageAction(undefined)
         requestAnimationFrame(()=>{ if (!editor.isDestroyed) editor.view.focus() })
       }} placed={(id,title,inserted)=>{

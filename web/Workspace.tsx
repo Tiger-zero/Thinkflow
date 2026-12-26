@@ -166,7 +166,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     [reloadId, setReloadId] = useState<string>()
   const [loading, setLoading] = useState(true),
     [error, setError] = useState(''),
-    [modal, setModal] = useState<Modal & { attempt?: TemplateAttempt }>(),
+    [modal, setModal] = useState<Modal & { attempt?: TemplateAttempt; interruptedChild?: boolean }>(),
     [menu, setMenu] = useState('')
   const [draftList, setDraftList] = useState<DraftList>(),
     [busy, setBusy] = useState(false),
@@ -188,6 +188,12 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     request = useRef(0),
     draftRequest = useRef(0)
   const drafts = draftList && draftList.owner === active ? draftList.items : []
+  const [interrupted, recoverChild] = useState<TemplateAttempt>()
+  useLayoutEffect(() => {
+    if (!interrupted || modal || expired) return
+    setModal({ type: 'new', parentId: interrupted.body.parentId ?? undefined, attempt: interrupted, interruptedChild: true })
+    recoverChild(undefined)
+  }, [interrupted, modal, expired])
   const activeEditor = useRef<import('@tiptap/core').Editor | null>(null)
   const sidebarRef = useRef<SidebarHandle>(null)
   const workspaceRef = useRef<HTMLDivElement>(null)
@@ -1087,6 +1093,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
               title={current.title}
               pages={livePages}
               onHelp={showHelp}
+              recoverChild={recoverChild}
               createChild={child => 'form' in child
                 ? copyTemplate(child, active.page.id)
                 : createPage(child.title, child.doc, active.page.id, child.key)}
@@ -1168,13 +1175,15 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
                     maxLength={300}
                     name="title"
                     disabled={modal.type === 'new' && (busy || !!modal.attempt)}
-                    defaultValue={modal.page?.title}
+                    defaultValue={modal.attempt?.body.title ?? modal.page?.title}
                     autoFocus
                     placeholder="输入页面名称"
                   />
                 </label>
               )}
-              {modal.type === 'new' && <TemplatePicker pages={livePages} ancestors={ancestors} disabled={busy || !!modal.attempt} />}
+              {modal.interruptedChild ? (
+                <p className="ws-template-note">父页已切换。继续会核对原请求并打开子页，不再向原文插入链接。</p>
+              ) : modal.type === 'new' && <TemplatePicker pages={livePages} ancestors={ancestors} disabled={busy || !!modal.attempt} />}
               {modal.attempt?.createdId && !busy && (
                 <small className="ws-template-note">页面已创建，重试只会刷新目录并打开页面。</small>
               )}

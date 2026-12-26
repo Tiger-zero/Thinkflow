@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Editor } from '@tiptap/react'
 import type { Node } from '@tiptap/pm/model'
 import { TextSelection } from '@tiptap/pm/state'
@@ -29,8 +29,9 @@ function ancestors(page:Page, pages:Map<string,Page>) {
 
 // Retain an immutable range across the dialog. Even a remote insertion into
 // another block invalidates offsets. Never attach a link to an arbitrary range.
-export function PageActions({editor, request, pages, parent, create, close, placed}: {
+export function PageActions({editor, request, pages, parent, create, close, placed, recoverChild}: {
   editor: Editor, request:PageAction, pages:Map<string,Page>, parent:string,
+  recoverChild: (attempt: TemplateAttempt) => void,
   create?:CreateChild, close:()=>void, placed:(id:string, title:string, inserted:boolean)=>void,
 }) {
   const reference=request.kind==='reference'
@@ -41,6 +42,17 @@ export function PageActions({editor, request, pages, parent, create, close, plac
   const last=useRef<{signature:string,key:string,doc?:Doc} | undefined>(undefined)
   const [attempt, setAttempt] = useState<TemplateAttempt>()
   const submitting=useRef(false)
+  // Switching collaboration modes replaces the editor, including this dialog.
+  // Transfer any outstanding request to the workspace once the POST settles.
+  const pending = useRef<TemplateAttempt | undefined>(undefined)
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      if (!submitting.current && pending.current) recoverChild(pending.current)
+    }
+  }, [recoverChild])
   const hit=useRef<HTMLButtonElement>(null)
   const available=[...pages.values()].filter(p=>!p.deletedAt)
   const results=reference ? available.filter(p=>p.title.toLowerCase().includes(text.trim().toLowerCase())).slice(0,50) : []
@@ -107,7 +119,13 @@ export function PageActions({editor, request, pages, parent, create, close, plac
     setError('')
     try {
       if (attempt || form.get('template') === 'page') {
-        const id = await create({ title, form, attempt, remember: setAttempt })
+        const id = await create({ title, form, attempt, remember: next => {
+          if (!mounted.current && !next.createdId) throw new Error('父页已更换，未发出创建请求。')
+          pending.current = next
+          setAttempt(next)
+        } })
+        if (!mounted.current) return
+        pending.current = undefined
         insert(id, title)
         return
       }
@@ -120,10 +138,15 @@ export function PageActions({editor, request, pages, parent, create, close, plac
       setError(e instanceof Error ? e.message : '暂时无法创建子页，请重试。')
     } finally {
       submitting.current=false
+      if (!mounted.current && pending.current) recoverChild(pending.current)
       setSaving(false)
     }
   }
-  const dismiss = () => { if (!submitting.current && canDismissTemplate(attempt)) close() }
+  const dismiss = () => {
+    if (submitting.current || !canDismissTemplate(attempt)) return
+    pending.current = undefined
+    close()
+  }
   const locked = !create || saving || !!attempt
   return <Dialog title="新建子页并插入链接" close={dismiss}>
     <form onSubmit={e=>{e.preventDefault();void submit(new FormData(e.currentTarget))}}>
