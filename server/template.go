@@ -17,11 +17,12 @@ func templateCopyEnabled() bool {
 
 func (a *App) createFromTemplate(w http.ResponseWriter, r *http.Request) error {
 	var input struct {
-		Key        string  `json:"key"`
-		InstanceID string  `json:"instanceId"`
-		SourceID   string  `json:"sourceId"`
-		Title      string  `json:"title"`
-		ParentID   *string `json:"parentId"`
+		Key        string          `json:"key"`
+		InstanceID string          `json:"instanceId"`
+		SourceID   string          `json:"sourceId"`
+		Title      string          `json:"title"`
+		ParentID   json.RawMessage `json:"parentId"`
+		Doc        json.RawMessage `json:"doc"`
 	}
 	// Only identifiers and a title travel over this route.
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
@@ -31,18 +32,26 @@ func (a *App) createFromTemplate(w http.ResponseWriter, r *http.Request) error {
 	if !validUUID(input.Key) || !validUUID(input.InstanceID) || !validUUID(input.SourceID) {
 		return fail(400, "缺少有效的请求键、站点或来源页面")
 	}
+	// The caller must explicitly select the root (null) or a parent.
+	var parent *string
+	if json.Unmarshal(input.ParentID, &parent) != nil || (parent != nil && !validUUID(*parent)) {
+		return fail(400, "请指定父页面或根目录")
+	}
+	if input.Doc != nil {
+		return fail(400, "复制已有页面时无需提交正文")
+	}
 	title, err := pageTitle(input.Title)
 	if err != nil {
 		return err
 	}
 	// Only immutable input belongs in the fingerprint. The source can change
 	// or disappear after a commit whose acknowledgement the client missed.
-	payload, err := json.Marshal([]any{input.InstanceID, input.SourceID, title, input.ParentID})
+	payload, err := json.Marshal([]any{input.InstanceID, input.SourceID, title, parent})
 	if err != nil {
 		return err
 	}
 	return a.commitCreation(w, r, pageCreation{
-		pageMeta: pageMeta{Title: title, ParentID: input.ParentID},
+		pageMeta: pageMeta{Title: title, ParentID: parent},
 		key:      input.Key, fingerprint: sessionDigest("template-copy-v1:" + string(payload)),
 		sourceID: input.SourceID, instanceID: input.InstanceID,
 	})

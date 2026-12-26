@@ -90,6 +90,10 @@ func TestTemplateCopyScopeAndRollback(t *testing.T) {
 	for _, key := range []string{"key", "sourceId", "instanceId", "parentId", "title"} {
 		invalid(key, "", 400)
 	}
+	noParent := maps.Clone(req)
+	delete(noParent, "parentId")
+	c.call(t, "POST", templateRoute, noParent, 400)
+	invalid("doc", json.RawMessage(defaultDoc), 400)
 	invalid("sourceId", foreign, 404)
 	invalid("sourceId", uuid.NewString(), 404)
 	invalid("parentId", foreign, 400)
