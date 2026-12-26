@@ -51,11 +51,13 @@ async function create(title, template, parent, source) {
 async function retryCopy(source, fault) {
   const title = '重试副本 ' + randomUUID().slice(0, 8)
   const dialog = await prepare(title, '使用已有页面', null, source)
-  const posts = [], statuses = []
+  const { id } = await (await page.request.get('/api/me')).json()
+  const posts = [], statuses = [], workspaces = []
   let lists = 0
   await page.route('**/api/pages', async route => {
     const request = route.request()
     if (request.method() === 'POST') {
+      workspaces.push(request.headers()['x-thinkflow-workspace'])
       posts.push(request.postDataJSON())
       const response = await route.fetch()
       statuses.push(response.status())
@@ -102,6 +104,7 @@ async function retryCopy(source, fault) {
     const pages = await (await page.request.get('/api/pages')).json()
     const created = pages.filter(p => p.title === title)
     console.log(fault, 'POST', statuses, '含请求键', posts.map(p => !!p.key), '目录匹配页数', created.length)
+    assert.ok(workspaces.every(header => header === id + '/' + source.instanceId), '所有创建请求应携带原账号和站点')
     return { posts, statuses, created, lists }
   } finally {
     await page.unroute('**/api/pages')

@@ -75,6 +75,59 @@ func (c pagesClient) create(t *testing.T, title string, parent any) string {
 	return page.ID
 }
 
+func TestCreatePageWorkspace(t *testing.T) {
+	a := testApp(t)
+	c, other := newPagesClient(t, a), newPagesClient(t, a)
+	a.registerAuth(c.mux)
+	owner := parsePageResult[account](t, c.call(t, "GET", "me", nil, 200)).ID
+	var instance string
+	if err := a.db.QueryRow(t.Context(), "SELECT instance_id FROM backup_settings").Scan(&instance); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(M{"key": uuid.NewString(), "title": "副本", "parentId": nil, "doc": json.RawMessage(defaultDoc)})
+	post := func(client pagesClient, want int, values ...string) pageSnapshot {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/pages", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for _, value := range values {
+			req.Header.Add("X-Thinkflow-Workspace", value)
+		}
+		req.AddCookie(client.cookie)
+		w := httptest.NewRecorder()
+		client.mux.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Errorf("create page got HTTP %d, want %d", w.Code, want)
+		}
+		if w.Code >= 400 {
+			return pageSnapshot{}
+		}
+		return parsePageResult[pageSnapshot](t, w.Body.Bytes())
+	}
+
+	workspace := owner + "/" + instance
+	stale := owner + "/" + uuid.NewString()
+	rejectMismatches := func() {
+		post(other, 409, workspace)
+		post(c, 409, stale)
+		post(c, 409, "")
+		post(c, 409, workspace, workspace)
+	}
+	rejectMismatches()
+	created := post(c, 201, workspace)
+	rejectMismatches()
+	replay := post(c, 200, workspace)
+	if created.ID == "" || replay.ID != created.ID || replay.InstanceID != instance {
+		t.Fatal("matching workspace did not replay the original creation")
+	}
+	var pages, actions int
+	if err := a.db.QueryRow(t.Context(), "SELECT (SELECT count(*) FROM pages), (SELECT count(*) FROM page_actions)").Scan(&pages, &actions); err != nil {
+		t.Fatal(err)
+	}
+	if pages != 1 || actions != 1 {
+		t.Errorf("got %d pages, %d receipts, want one of each", pages, actions)
+	}
+}
+
 func TestTodayPage(t *testing.T) {
 	a := testApp(t)
 	c, other := newPagesClient(t, a), newPagesClient(t, a)

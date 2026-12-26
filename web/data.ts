@@ -40,7 +40,9 @@ export class HttpError extends Error {
 export function rejectedPatch(error: unknown) {
   return error instanceof HttpError && (error.status === 400 || error.status === 413)
 }
-export async function api<T = any>(path: string, method = 'GET', data?: any, signal?: AbortSignal): Promise<T> {
+export async function api<T = any>(
+  path: string, method = 'GET', data?: any, signal?: AbortSignal, headers?: Record<string, string>,
+): Promise<T> {
   // Only a full GET can establish that the page is gone. In particular,
   // /blocks/:id, history, and the private-library filter have other semantics.
   const id = method === 'GET' && /^pages\/([a-f0-9-]{36})$/i.exec(path)?.[1]
@@ -52,7 +54,7 @@ export async function api<T = any>(path: string, method = 'GET', data?: any, sig
     cache: 'no-store',
     credentials: 'same-origin',
     redirect: check ? 'manual' : 'follow',
-    headers: data !== undefined && !file ? { 'Content-Type': 'application/json' } : undefined,
+    headers: data !== undefined && !file ? { ...headers, 'Content-Type': 'application/json' } : headers,
     body: data === undefined ? undefined : file ? data : JSON.stringify(data),
   })
   if (!response.ok) {

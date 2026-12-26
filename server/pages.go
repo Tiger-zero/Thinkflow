@@ -206,6 +206,16 @@ func (a *App) createPageFromDoc(w http.ResponseWriter, r *http.Request, page pag
 		if err := lockTree(ctx, tx, owner); err != nil {
 			return err
 		}
+		// The optional workspace is a precondition, never a source of authority.
+		// Hold the instance stable through both receipt replay and creation.
+		if expected := r.Header.Values("X-Thinkflow-Workspace"); len(expected) > 0 {
+			if err := tx.QueryRow(ctx, "SELECT instance_id FROM backup_settings FOR SHARE").Scan(&instance); err != nil {
+				return err
+			}
+			if len(expected) != 1 || expected[0] != owner+"/"+instance {
+				return fail(http.StatusConflict, "账号或站点已改变，请在原工作区的目录中核实创建结果")
+			}
+		}
 		if key != "" {
 			id, err := previousAction(ctx, tx, owner, key, fingerprint)
 			if err != nil {

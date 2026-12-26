@@ -33,7 +33,10 @@ export async function submitTemplate(attempt: TemplateAttempt, user: Identity, r
   } else if (current.instanceId !== instanceId) throw unknown
 
   if (createdId) return createdId
-  const receipt = await api<Pick<Snapshot, 'id' | 'instanceId' | 'version'>>('pages', 'POST', { title, parentId, doc, key })
+  const receipt = await api<Pick<Snapshot, 'id' | 'instanceId' | 'version'>>(
+    'pages', 'POST', { title, parentId, doc, key }, undefined,
+    { 'X-Thinkflow-Workspace': ownerId + '/' + instanceId },
+  )
   if (!isId(receipt?.id) || receipt.instanceId !== instanceId ||
       !Number.isSafeInteger(receipt.version) || receipt.version < 1)
     throw new Error('无法确认创建结果，请重试原请求或在目录中核实。')
