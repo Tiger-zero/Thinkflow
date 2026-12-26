@@ -298,6 +298,122 @@ async function expectDraftLocks(page, ...ids) {
   }, ids)
 }
 
+async function draftInAnotherTab(page, id, suffix) {
+  const tab = await page.context().newPage()
+  tab.setDefaultTimeout(8000)
+  await tab.route('**/api/pages/' + id + '/content', route => route.abort(), { times: 1 })
+  await tab.goto('/p/' + id)
+  await tab.locator('.ws-document .tiptap[contenteditable=true] p').first().click()
+  await tab.keyboard.press('End')
+  await tab.keyboard.insertText(suffix)
+  await tab.getByRole('button', { name: '重试保存' }).waitFor()
+  return tab
+}
+
+// Only hold the second prefix scan (others), after Writer.open has chosen its
+// session. Delay event delivery rather than locking out IndexedDB writes.
+async function holdDraftList(page, id, fail) {
+  await page.evaluate(({ id, fail }) => {
+    const open = IDBObjectStore.prototype.openCursor
+    let scans = 0
+    IDBObjectStore.prototype.openCursor = function(range, ...args) {
+      const cursor = open.call(this, range, ...args)
+      if (range?.lower?.endsWith?.('/draft/' + id + '/') && ++scans === 2) {
+        IDBObjectStore.prototype.openCursor = open
+        const tx = this.transaction
+        tx.addEventListener(fail ? 'abort' : 'complete', event => {
+          event.stopImmediatePropagation()
+          window.releaseDraftList = () => tx.dispatchEvent(new Event(event.type))
+        }, { once: true })
+        if (fail) tx.abort()
+      }
+      return cursor
+    }
+  }, { id, fail })
+}
+
+for (const fail of [false, true]) {
+  const scenario = fail ? '失败' : '迟到'
+  test('草稿列表' + scenario + '时不显示或另存上一页的草稿，当前页仍能保存', async t => {
+    const { page, api, id, button, append, saved, server } = await fixture(t, '甲')
+    const other = await api('pages', 'POST', { title: randomUUID(), doc: doc('乙') })
+    await Promise.all(['一', '二'].map(text => draftInAnotherTab(page, id, text)))
+    await page.reload()
+    const recover = button('找回其他草稿')
+    await recover.click()
+    const rows = page.locator('.ws-draft')
+    assert.equal(await rows.count(), 2)
+    if (fail) await button('关闭').click()
+
+    await holdDraftList(page, other.id, fail)
+    await navigate(page, other.id, '乙')
+    await page.waitForFunction(() => !!window.releaseDraftList)
+    if (fail) {
+      await page.evaluate(() => window.releaseDraftList())
+      await page.getByRole('alert').filter({ hasText: '草稿' }).waitFor()
+    }
+    // Exercise a leaked action even when the dialog was closed before navigation.
+    const entry = await recover.isVisible()
+    if (entry && !await page.getByRole('dialog').isVisible()) await recover.click()
+    const copy = rows.getByRole('button', { name: '另存为新页' }).first()
+    let creates = 0
+    await page.route('**/api/pages', route => {
+      if (route.request().method() !== 'POST') return route.continue()
+      creates++
+      return route.abort()
+    })
+    if (await copy.isVisible() && await copy.isEnabled()) {
+      await Promise.all([page.waitForRequest('**/api/pages'), copy.click()])
+    }
+    assert.equal(creates, 0, '乙页不得发出甲页草稿的另存请求')
+    assert.equal(entry, false)
+    assert.equal(await page.locator('.ws-draft').count(), 0)
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    await append('本页修改')
+    await saved()
+    await server(['乙本页修改'], 2, other.id)
+    await server(['甲'], 1)
+    if (!fail) {
+      await navigate(page, id, '甲')
+      await recover.click()
+      await page.evaluate(() => window.releaseDraftList())
+      await rows.first().getByRole('button', { name: '在原页继续编辑' }).click()
+      await page.getByText(/另一窗口正在编辑此草稿/).waitFor()
+      assert.equal(await rows.count(), 2)
+    }
+  })
+
+  test('草稿列表' + scenario + '时接续的草稿无需再次输入即可自动保存', async t => {
+    const { page, api, saved, server } = await fixture(t, '甲')
+    const other = await api('pages', 'POST', { title: randomUUID(), doc: doc('乙') })
+    const tab = await draftInAnotherTab(page, other.id, '待提交')
+    await tab.close()
+    await holdDraftList(page, other.id, fail)
+    await navigate(page, other.id, '乙待提交')
+    await page.waitForFunction(() => !!window.releaseDraftList)
+    if (fail) await page.evaluate(() => window.releaseDraftList())
+    await saved()
+    await server(['乙待提交'], 2, other.id)
+    if (!fail) await page.evaluate(() => window.releaseDraftList())
+  })
+}
+
+test('草稿另存回执迟到时不覆盖后续导航', async t => {
+  const { page, api, id, button, editor, server } = await fixture(t, '甲')
+  const other = await api('pages', 'POST', { title: randomUUID(), doc: doc('乙') })
+  await draftInAnotherTab(page, id, '草稿')
+  await page.reload()
+  await button('找回其他草稿').click()
+  const copy = await pausePost(page, 'pages', () => button('另存为新页').click(),
+    () => navigate(page, other.id, '乙'))
+  const { title } = await api('pages/' + copy.id)
+  await page.locator('.ws-page-link').getByText(title, { exact: true }).waitFor()
+  await page.locator('.ws-document[aria-busy=false]').waitFor()
+  assert.equal(new URL(page.url()).pathname, '/p/' + other.id)
+  assert.equal(await editor.textContent(), '乙')
+  await server(['甲草稿'], 1, copy.id)
+})
+
 test('切页释放干净草稿锁，后台保存完成后再释放未确认页面', async t => {
   const { page, api, id, path, append, server } = await fixture(t, '甲')
   const other = await api('pages', 'POST', { title: randomUUID(), doc: doc('乙') })

@@ -58,6 +58,7 @@ const Backups = feature('备份与恢复', () => import('./Backups'))
 const PageGraph = feature('页面关系图', () => import('./PageGraph'))
 const SharePanel = feature('分享与协作', () => import('./SharePanel'))
 
+type DraftList = { owner: Writer; requestId: number; items: Draft[]; failed?: boolean }
 type OpenOptions = {
   refresh?: boolean
   selectedDraft?: string
@@ -162,7 +163,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
     [error, setError] = useState(''),
     [modal, setModal] = useState<Modal>(),
     [menu, setMenu] = useState('')
-  const [drafts, setDrafts] = useState<Draft[]>([]),
+  const [draftList, setDraftList] = useState<DraftList>(),
     [busy, setBusy] = useState(false),
     [online, setOnline] = useState(navigator.onLine)
   const [mobile, setMobileNav] = useState(false),
@@ -179,7 +180,9 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
   const [mobileRead, setMobileRead] = useState(() => matchMedia('(max-width: 760px)').matches)
   const writers = useRef(new Map<string, Writer>()),
     activeRef = useRef<Writer | undefined>(undefined),
-    request = useRef(0)
+    request = useRef(0),
+    draftRequest = useRef(0)
+  const drafts = draftList && draftList.owner === active ? draftList.items : []
   const activeEditor = useRef<import('@tiptap/core').Editor | null>(null)
   const sidebarRef = useRef<SidebarHandle>(null)
   const workspaceRef = useRef<HTMLDivElement>(null)
@@ -475,14 +478,23 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
         localStorage.setItem('thinkflow/' + user.id + '/recent', JSON.stringify(next))
         return next
       })
-      const others = await w.others()
-      if (counter === request.current) {
-        setDrafts(others)
-        if (fromCache && !w.dirty && (others.length > 1 || others.some(d => !d.lockProtected))) {
+      // A failed attempt to switch (e.g. a locked draft) leaves the current
+      // recovery choices valid. Invalidate them once a writer takes over.
+      const list: DraftList = { owner: w, requestId: counter, items: [] }
+      draftRequest.current = counter
+      setDraftList(list)
+      setModal(previous => previous?.type === 'recover' ? undefined : previous)
+      w.schedule()
+      const current = () => activeRef.current === list.owner && request.current === list.requestId
+      void w.others().then(items => {
+        if (!current()) return
+        setDraftList({ ...list, items })
+        if (fromCache && !list.owner.dirty && (items.length > 1 || items.some(d => !d.lockProtected))) {
           manage('recover')
         }
-      }
-      w.schedule()
+      }, () => {
+        if (current()) setDraftList({ ...list, failed: true })
+      })
       return counter === request.current && activeRef.current === w
     } catch (e) {
       if (counter === request.current && !afterRestore) setError(e instanceof Error ? e.message : String(e))
@@ -722,6 +734,19 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
       setLeftClosed(false)
     }
     sidebarRef.current?.revealCurrent()
+  }
+  async function recoverDraft(draft: Draft, action: 'resume' | 'copy') {
+    if (!draftList || activeRef.current !== draftList.owner || draftRequest.current !== draftList.requestId) return
+    const source = draftList.owner.page.id
+    if (action === 'resume') {
+      await open(source, undefined, 'replace', { selectedDraft: draft.session })
+      return
+    }
+    const navigation = request.current
+    const id = await createPage(draft.title + '（找回的草稿）', copyDoc(draft.doc, source))
+    if (navigation !== request.current || activeRef.current !== draftList.owner) return
+    close()
+    await open(id)
   }
   async function saveConflictCopy(w: Writer) {
     const seq = w.seq, navigation = request.current
@@ -982,6 +1007,12 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
         </div>}
         {active && !active.page.live && <SaveAlerts writer={active} busy={busy} downloadDraft={downloadDraft}
           compare={() => manage('compare')} saveCopy={() => actionable(() => saveConflictCopy(active))} />}
+        {draftList?.failed && draftList.owner === active && (
+          <div className="ws-notice" role="alert">
+            暂时无法读取此页的其他草稿，请重新打开页面后重试。
+            <Tool name="close" label="关闭提示" click={() => setDraftList(undefined)} />
+          </div>
+        )}
         {active && drafts.length > 0 && (
           <div className="ws-notice">
             此页还有其他编辑会话的草稿。<button onClick={() => manage('recover')}>找回其他草稿</button>
@@ -1176,18 +1207,14 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
                     <small>{plain(d.doc).slice(-160)}</small>
                   </span>
                   <button
-                    disabled={busy || active.dirty || active.saving || active.page.live || active.paused}
-                    onClick={() => actionable(async () => {
-                      await open(active.page.id, undefined, 'replace', { selectedDraft: d.session })
-                    })}
+                    disabled={loading || busy || active.dirty || active.saving || active.page.live || active.paused}
+                    onClick={() => actionable(() => recoverDraft(d, 'resume'))}
                   >
                     在原页继续编辑
                   </button>
                   <button
-                    disabled={busy}
-                    onClick={() =>
-                      actionable(() => create(d.title + '（找回的草稿）', copyDoc(d.doc, active.page.id)))
-                    }
+                    disabled={loading || busy}
+                    onClick={() => actionable(() => recoverDraft(d, 'copy'))}
                   >
                     另存为新页
                   </button>
