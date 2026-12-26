@@ -238,6 +238,23 @@ test('无法持久化拒绝标记时提示并停用离线副本，仍能在线�
   await link.hover()
   await card.getByText(/没有此页面的副本|无权查看/).waitFor()
   assert.doesNotMatch(await card.innerText(), /来源段落的内容|在线授权的新内容/)
+  await dismissPreview(page,card)
+  await context.setOffline(false)
+  // A subsequent denial in a healthy tab must also invalidate this tab's
+  // in-memory generation, even if the prior local marker could not be saved.
+  await page.route('**/api/pages/' + target, route => route.fulfill({json:fresh}), {times:1})
+  await page.evaluate(id => {
+    history.pushState({}, '', '/p/' + id)
+    dispatchEvent(new PopStateEvent('popstate'))
+  }, target)
+  await editor.getByText('在线授权的新内容').waitFor()
+  const other = await context.newPage()
+  await other.goto(source)
+  await other.route('**/api/pages/' + target, route => route.fulfill({status:403,json:{}}), {times:1})
+  await other.locator('.tiptap').getByText('引用来源',{exact:true}).hover()
+  await other.getByRole('region',{name:'链接预览'}).getByText(/页面不存在或无权查看/).waitFor()
+  await page.bringToFront()
+  await editor.getByText('在线授权的新内容').waitFor({state:'hidden'})
 })
 
 test('旧版会话接口不返回实例时，新窗口等待整页验证不会使已验证窗口退出', async t => {

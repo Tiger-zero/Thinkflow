@@ -40,10 +40,10 @@ function current(s: PageScope) {
 
 function notify(key: string, failed: boolean) {
   if (!session || !key.startsWith(prefix + actor(session.user) + '/')) return
-  if (failed) {
-    disabled.set(key, uuid())
-    session.warn()
-  }
+  // A sibling may persist a newer denial after this tab ran out of quota.
+  // Its storage event must invalidate our in-memory generation as well.
+  if (failed || disabled.has(key)) disabled.set(key, uuid())
+  if (failed) session.warn()
   for (const listener of listeners) listener(key.slice(key.lastIndexOf('/') + 1))
 }
 
