@@ -1,4 +1,4 @@
-// Run against a production build with a disposable account. Creates four pages.
+// Run against a production build with a disposable account.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { chromium } from 'playwright-core'
@@ -26,7 +26,7 @@ async function snapshot(id) {
   assert.equal(response.status(), 200)
   return response.json()
 }
-async function create(title, template, parent, source) {
+async function prepare(title, template, parent, source) {
   if (parent) {
     await link(parent).hover()
     await button(sidebar, '在「' + parent + '」下新建子页').click()
@@ -37,11 +37,75 @@ async function create(title, template, parent, source) {
   assert.equal(await select.inputValue(), '')
   await select.selectOption({ label: template })
   if (source) await dialog.getByRole('combobox', { name: '来源页面' }).selectOption(source.id)
+  return dialog
+}
+async function create(title, template, parent, source) {
+  const dialog = await prepare(title, template, parent, source)
   await button(dialog, '创建').click()
   await opened(title)
   const result = await snapshot(new URL(page.url()).pathname.split('/').at(-1))
   assert.equal(result.title, title)
   return result
+}
+
+async function retryCopy(source, fault) {
+  const title = '重试副本 ' + randomUUID().slice(0, 8)
+  const dialog = await prepare(title, '使用已有页面', null, source)
+  const posts = [], statuses = []
+  let lists = 0
+  await page.route('**/api/pages', async route => {
+    const request = route.request()
+    if (request.method() === 'POST') {
+      posts.push(request.postDataJSON())
+      const response = await route.fetch()
+      statuses.push(response.status())
+      if (posts.length === 1 && fault === 'receipt') return route.abort('failed')
+      if (posts.length === 1 && fault === 'identity') {
+        const result = await response.json()
+        return route.fulfill({ response, json: { ...result, id: [result.id] } })
+      }
+      if (posts.length === 1 && fault === 'open') {
+        const { id } = await response.json()
+        await page.route('**/api/pages/' + id, r => r.abort('failed'), { times: 1 })
+      }
+      return route.fulfill({ response })
+    }
+    if (request.method() === 'GET' && posts.length && ++lists === 1 && fault === 'directory')
+      return route.fulfill({ status: 503, json: { message: '暂时无法读取目录' } })
+    return route.continue()
+  })
+  try {
+    await button(dialog, '创建').click()
+    await dialog.getByRole('alert').waitFor()
+    const retry = dialog.locator('form .ws-primary')
+    if (fault === 'identity') {
+      // A malformed success may already have committed. Keep all original parameters frozen.
+      assert.equal(await retry.innerText(), '重试创建')
+      for (const name of ['页面名称', '页面模板', '来源页面']) assert(await dialog.getByLabel(name).isDisabled())
+      page.once('dialog', prompt => prompt.dismiss())
+      await button(dialog, '取消').click()
+      await dialog.waitFor()
+      for (const change of [{ id: randomUUID() }, { instanceId: randomUUID() }]) {
+        await page.route('**/api/me', async route => {
+          const response = await route.fetch()
+          await route.fulfill({ response, json: { ...await response.json(), ...change } })
+        }, { times: 1 })
+        const checked = page.waitForResponse('**/api/me')
+        await retry.click()
+        await checked
+        await dialog.getByRole('alert').filter({ hasText: '目录' }).waitFor()
+        assert.equal(posts.length, 1)
+      }
+    }
+    await retry.click()
+    await opened(title)
+    const pages = await (await page.request.get('/api/pages')).json()
+    const created = pages.filter(p => p.title === title)
+    console.log(fault, 'POST', statuses, '含请求键', posts.map(p => !!p.key), '目录匹配页数', created.length)
+    return { posts, statuses, created, lists }
+  } finally {
+    await page.unroute('**/api/pages')
+  }
 }
 
 // Compare the saved body separately from the IDs of every block, including nested ones.
@@ -147,8 +211,30 @@ try {
   await opened(child.title)
   assert.equal(new URL(page.url()).pathname, '/p/' + child.id)
   await button(outline, grandchild.title).waitFor()
-  assert.deepEqual(errors, [])
   console.log('PASS 大纲仅列直接子页面，设置刷新后保留，点击跳转后更新子页面列表')
+
+  const lost = await retryCopy(source, 'receipt')
+  const refresh = await retryCopy(source, 'directory')
+  const identity = await retryCopy(source, 'identity')
+  const open = await retryCopy(source, 'open')
+  assert.equal(lost.created.length, 1)
+  assert.deepEqual(lost.statuses, [201, 200])
+  assert.ok(lost.posts[0].key)
+  assert.deepEqual(Object.keys(lost.posts[0]).sort(), ['doc', 'key', 'parentId', 'title'])
+  assert.deepEqual(lost.posts[1], lost.posts[0], new Error('建页回执丢失后请求发生改变'))
+  console.log('PASS 模板建页回执丢失后使用原键和原副本重试，只创建一个页面')
+  assert.equal(refresh.posts.length, 1)
+  assert.equal(refresh.lists, 2)
+  assert.equal(refresh.created.length, 1)
+  console.log('PASS 建页后目录读取失败，重试仅刷新目录和打开已建页面')
+  assert.deepEqual(identity.statuses, [201, 200])
+  assert.equal(identity.created.length, 1)
+  assert.deepEqual(identity.posts[1], identity.posts[0], new Error('无效回执后请求发生改变'))
+  console.log('PASS 无效回执后保留原参数，账号或站点变化时禁止重发')
+  assert.equal(open.posts.length, 1)
+  assert.equal(open.created.length, 1)
+  console.log('PASS 建页后正文读取失败，重试不重新建页')
+  assert.deepEqual(errors, [])
 } finally {
   await browser.close()
 }

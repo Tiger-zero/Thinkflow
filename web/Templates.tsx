@@ -1,5 +1,6 @@
 import { lazy, useEffect, useState } from 'react'
-import { api, copyDoc, type Doc, type Page, type Snapshot } from './data'
+import { api, copyDoc, uuid, type Doc, type Page, type Snapshot } from './data'
+import type { TemplateAttempt } from './templateRequest'
 
 // The create-page endpoint assigns fresh block IDs to built-in templates.
 function heading(text: string) {
@@ -35,12 +36,14 @@ const templates = [
   },
 ]
 
-export function TemplatePicker({ pages, ancestors }: { pages: Page[], ancestors: (page: Page) => Page[] }) {
+export function TemplatePicker({ pages, ancestors, disabled }: {
+  pages: Page[], ancestors: (page: Page) => Page[], disabled?: boolean,
+}) {
   const [choice, setChoice] = useState('')
   return <>
     <label>
       页面模板
-      <select name="template" value={choice} onChange={e => setChoice(e.target.value)}>
+      <select disabled={disabled} name="template" value={choice} onChange={e => setChoice(e.target.value)}>
         <option value="">空白页面</option>
         {templates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
         {pages.length > 0 && <option value="page">使用已有页面</option>}
@@ -48,7 +51,7 @@ export function TemplatePicker({ pages, ancestors }: { pages: Page[], ancestors:
     </label>
     {choice === 'page' && <label>
       来源页面
-      <select required name="sourcePage" defaultValue="">
+      <select disabled={disabled} required name="sourcePage" defaultValue="">
         <option value="" disabled>选择页面</option>
         {pages.map(page => <option key={page.id} value={page.id}>
           {[...ancestors(page), page].map(p => p.title).join(' / ')}
@@ -63,16 +66,23 @@ export function TemplatePicker({ pages, ancestors }: { pages: Page[], ancestors:
   </>
 }
 
+async function copySource(form: FormData) {
+  const sourceId = String(form.get('sourcePage') || '')
+  if (!sourceId) throw new Error('请选择来源页面')
+  const source = await api<Snapshot>('pages/' + encodeURIComponent(sourceId))
+  if (source.id !== sourceId) throw new Error('无法核实来源页面')
+  if (source.deletedAt) throw new Error('来源页面已移入回收站')
+  return { sourceId, instanceId: source.instanceId, doc: copyDoc(source.doc, sourceId) }
+}
+
+export async function prepareTemplate(form: FormData, ownerId: string, title: string, parentId?: string): Promise<TemplateAttempt> {
+  return { key: uuid(), ownerId, title, parentId: parentId || null, ...await copySource(form) }
+}
+
 export async function templateDoc(form: FormData): Promise<Doc | undefined> {
   const choice = form.get('template')
   if (!choice) return
-  if (choice === 'page') {
-    const id = String(form.get('sourcePage') || '')
-    if (!id) throw new Error('请选择来源页面')
-    const source = await api<Snapshot>('pages/' + encodeURIComponent(id))
-    if (source.deletedAt) throw new Error('来源页面已移入回收站')
-    return copyDoc(source.doc, source.id)
-  }
+  if (choice === 'page') return (await copySource(form)).doc
   const template = templates.find(t => t.id === choice)
   if (!template) throw new Error('请选择可用的页面模板')
   return { type: 'doc', content: template.blocks() }

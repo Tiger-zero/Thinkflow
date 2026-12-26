@@ -18,7 +18,8 @@ import BackupNotice from './BackupNotice'
 import { Tool } from './Controls'
 import CommandHelp from './CommandHelp'
 import { commentSelection } from './commentAnchor'
-import { dailyDoc, DailySettings, TemplatePicker, templateDoc } from './Templates'
+import { dailyDoc, DailySettings, prepareTemplate, TemplatePicker, templateDoc } from './Templates'
+import { submitTemplate, type TemplateAttempt } from './templateRequest'
 import Dialog, { type Modal } from './Dialog'
 import { feature } from './feature'
 import { useQuietTools, useReadingDrawer } from './reading'
@@ -161,7 +162,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
     [reloadId, setReloadId] = useState<string>()
   const [loading, setLoading] = useState(true),
     [error, setError] = useState(''),
-    [modal, setModal] = useState<Modal>(),
+    [modal, setModal] = useState<Modal & { attempt?: TemplateAttempt }>(),
     [menu, setMenu] = useState('')
   const [draftList, setDraftList] = useState<DraftList>(),
     [busy, setBusy] = useState(false),
@@ -244,6 +245,12 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
   const close = () => {
     setMenu('')
     setModal(undefined)
+  }
+  const dismiss = () => {
+    if (modal?.type === 'new' && busy) return
+    if (modal?.attempt && !modal.attempt.createdId &&
+        !window.confirm('创建结果尚未确认。关闭后无法重试原请求，请先在目录中核实是否已创建，再修改参数。确定关闭？')) return
+    close()
   }
   const manage = useCallback((type: Modal['type'], page?: Page, parentId?: string) => {
     setMenu('')
@@ -618,8 +625,19 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
       p = modal?.page
     await actionable(async () => {
       if (modal?.type === 'new') {
-        if (!title) throw new Error('请输入页面名称')
-        await create(title, await templateDoc(form), modal.parentId)
+        if (!modal.attempt && !title) throw new Error('请输入页面名称')
+        if (!modal.attempt && form.get('template') !== 'page') {
+          await create(title, await templateDoc(form), modal.parentId)
+          return
+        }
+        const attempt = modal.attempt ?? await prepareTemplate(form, user.id, title, modal.parentId)
+        if (!modal.attempt) setModal({ ...modal, attempt })
+        const createdId = await submitTemplate(attempt, user, !!modal.attempt)
+        setModal({ ...modal, attempt: { ...attempt, createdId } })
+        const all = await pagesList()
+        if (!all.some(page => page.id === createdId && !page.deletedAt))
+          throw new Error('页面已创建，目录尚未更新。请重试打开页面。')
+        if (await open(createdId)) close()
         return
       }
       if (!p) return
@@ -1086,7 +1104,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
         swap={active&&reference.id!==active.page.id&&!reference.file&&!mobileRead?swap:undefined}
         mobile={mobileRead} close={closeReference} onOpen={open} onReference={showReference}/>}
       {modal && (
-        <Dialog key={modal.type} title={titleOf[modal.type]} close={close}>
+        <Dialog key={modal.type} title={titleOf[modal.type]} close={dismiss}>
           {error && (
             <p role="alert" className="ws-notice">
               {error}
@@ -1105,13 +1123,17 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
                     required
                     maxLength={300}
                     name="title"
+                    disabled={modal.type === 'new' && (busy || !!modal.attempt)}
                     defaultValue={modal.page?.title}
                     autoFocus
                     placeholder="输入页面名称"
                   />
                 </label>
               )}
-              {modal.type === 'new' && <TemplatePicker pages={livePages} ancestors={ancestors} />}
+              {modal.type === 'new' && <TemplatePicker pages={livePages} ancestors={ancestors} disabled={busy || !!modal.attempt} />}
+              {modal.attempt?.createdId && !busy && (
+                <small className="ws-template-note">页面已创建，重试只会刷新目录并打开页面。</small>
+              )}
               {modal.type === 'move' && (
                 <label>
                   上级页面
@@ -1137,11 +1159,12 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
                 </p>
               )}
               <footer>
-                <button type="button" onClick={close}>
+                <button type="button" onClick={dismiss}>
                   取消
                 </button>
                 <button className={modal.type === 'delete' ? 'ws-primary ws-destructive' : 'ws-primary'} disabled={busy || blocking.length > 0}>
-                  {modal.type === 'delete' ? '移到回收站' : modal.type === 'new' ? '创建' : '确定'}
+                  {modal.attempt ? (modal.attempt.createdId ? '重新打开' : '重试创建') :
+                    modal.type === 'delete' ? '移到回收站' : modal.type === 'new' ? '创建' : '确定'}
                 </button>
               </footer>
             </form>
