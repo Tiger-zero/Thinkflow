@@ -124,7 +124,7 @@ export function PageActions({editor, request, pages, parent, create, close, plac
     }
   }
   const dismiss = () => { if (!submitting.current && canDismissTemplate(attempt)) close() }
-  const locked = saving || !!attempt
+  const locked = !create || saving || !!attempt
   return <Dialog title="新建子页并插入链接" close={dismiss}>
     <form onSubmit={e=>{e.preventDefault();void submit(new FormData(e.currentTarget))}}>
       <label>子页面名称
@@ -134,11 +134,11 @@ export function PageActions({editor, request, pages, parent, create, close, plac
         使用已有同名子页「{p.title}」
       </button>)}
       <TemplatePicker disabled={locked} pages={available} ancestors={p=>ancestors(p,pages)}/>
-      <p className="ws-template-note">创建后继续编辑当前页面。撤销链接不会删除子页。</p>
+      <p className="ws-template-note">{create ? '创建后继续编辑当前页面。撤销链接不会删除子页。' : '当前为只读模式，恢复编辑后可继续创建。'}</p>
       {error && <p role="alert">{error}</p>}
       <footer>
         <button type="button" disabled={saving} onClick={dismiss}>取消</button>
-        <button className="ws-primary" disabled={saving || !text.trim()}>{saving?'正在创建…':'创建并插入'}</button>
+        <button className="ws-primary" disabled={!create || saving || !text.trim()}>{saving?'正在创建…':'创建并插入'}</button>
       </footer>
     </form>
   </Dialog>

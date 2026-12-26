@@ -1,4 +1,5 @@
 import { api, copyDoc, uuid, type CreateReceipt, type Doc, type OnlineUser, type Snapshot, type TemplateCopyRequest, type User } from './data'
+import { isCurrentWorkspace } from './pageCache'
 
 // Freeze the transport and payload together. A rollout between attempts must
 // never turn an uncertain creation into a write via a different endpoint.
@@ -58,6 +59,9 @@ export async function submitTemplate(user: User, parentId: string | null, select
   } else if ((path === 'pages/from-template' || current.instanceId !== undefined) &&
              current.instanceId !== instanceId) throw unverified()
 
+  // Legacy sessions learn their instance from the first complete page, even
+  // when the User supplied at login still contains only the account.
+  if (!isCurrentWorkspace(ownerId, instanceId)) throw unverified()
   if (createdId) return createdId
   if (!prior) remember(attempt)
   const receipt = await api<CreateReceipt>(path, 'POST', body, undefined,

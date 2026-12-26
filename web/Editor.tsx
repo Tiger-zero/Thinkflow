@@ -387,7 +387,8 @@ function Editor(props: Props & { ready:boolean; extensions:LiveSession['extensio
     if (!readOnly) return
     setGallery(false)
     setSaveList(undefined)
-    setPageAction(undefined)
+    // A child dialog may hold the only copy of a pending creation key.
+    setPageAction(action => action?.kind === 'child' ? action : undefined)
     // Close desktop controls that can dispatch commands even on a non-editable view.
     setMenu(null)
     setBlockMenu(null)
@@ -1044,8 +1045,8 @@ function Editor(props: Props & { ready:boolean; extensions:LiveSession['extensio
       }).run()) setNotice('请在普通段落中插入图片。')
     }}/>}
     <input ref={uploader} type="file" hidden multiple aria-label="选择上传文件" onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value='';void queueFiles(files,uploadAt.current??editor?.state.selection.from??1,fileKind.current)}}/>
-    {pageAction && editor && !readOnly && <PageActions editor={editor} request={pageAction} pages={pages}
-      parent={props.pageId} create={props.createChild} close={()=>{
+    {pageAction && editor && (!readOnly || pageAction.kind === 'child') && <PageActions editor={editor} request={pageAction} pages={pages}
+      parent={props.pageId} create={readOnly ? undefined : props.createChild} close={()=>{
         setPageAction(undefined)
         requestAnimationFrame(()=>{ if (!editor.isDestroyed) editor.view.focus() })
       }} placed={(id,title,inserted)=>{

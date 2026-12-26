@@ -34,9 +34,9 @@ export function pageScope(userId: string, pageId: string): PageScope {
   return {userId, pageId, instanceId: session?.user.id === userId ? session.user.instanceId || '' : ''}
 }
 
-function current(s: PageScope) {
+export function isCurrentWorkspace(userId: string, instanceId: string) {
   const user = session?.user
-  return user && s.userId === user.id && s.instanceId === user.instanceId &&
+  return !!user && userId === user.id && instanceId === user.instanceId &&
     offlineIdentityMatches(user)
 }
 
@@ -84,12 +84,12 @@ export async function denyPage(s: PageScope): Promise<void> {
 }
 
 export function allowed(s: PageScope, page: Snapshot) {
-  return current(s) && page.id === s.pageId && page.instanceId === s.instanceId && !page.deletedAt &&
+  return isCurrentWorkspace(s.userId, s.instanceId) && page.id === s.pageId && page.instanceId === s.instanceId && !page.deletedAt &&
     (page.cacheGeneration ?? null) === generation(s)
 }
 
 export async function readAllowed(s: PageScope): Promise<Snapshot | undefined> {
-  if (!current(s) || disabled.has(denialKey(s))) return
+  if (!isCurrentWorkspace(s.userId, s.instanceId) || disabled.has(denialKey(s))) return
   const page = await read<Snapshot>(snapshotKey(s))
   if (page && allowed(s, page)) return page
 }

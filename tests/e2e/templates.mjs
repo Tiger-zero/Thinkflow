@@ -308,7 +308,28 @@ try {
   console.log('PASS 无效回执后保留原参数，账号或站点变化时禁止重发')
   assert.equal(open.posts.length, 1)
   console.log('PASS 建页后正文读取失败，重试不重新建页')
-  await create('空白 ' + suffix, '空白页面')
+  const blank = await create('空白 ' + suffix, '空白页面')
+
+  // A legacy login learns its instance from the first full page. After a restore,
+  // account and page IDs can still match even though that instance has changed.
+  const me = await (await page.request.get('/api/me')).json()
+  await page.route('**/api/me', route => route.fulfill({ json: { id: me.id, username: me.username } }), { times: 1 })
+  await page.reload()
+  await opened(blank.title)
+  const dialog = await prepare('站点切换 ' + suffix, '使用已有页面', undefined, source)
+  await page.route('**/api/me', route => route.fulfill({
+    json: { ...me, instanceId: randomUUID(), capabilities: { templateCopyV1: true } },
+  }), { times: 1 })
+  let writes = 0
+  await page.route(pageRoute, route => {
+    if (route.request().method() !== 'POST') return route.continue()
+    writes++
+    return route.abort()
+  })
+  await button(dialog, '创建').click()
+  await dialog.getByRole('alert').waitFor()
+  assert.equal(writes, 0, '不能在恢复后的另一个实例上开始复制')
+  console.log('PASS 旧服务通过页面确认站点后，新服务切换实例时禁止首次写入')
   assert.deepEqual(errors, [])
 } finally {
   await browser.close()
