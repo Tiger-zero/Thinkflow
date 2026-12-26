@@ -186,6 +186,7 @@ async function linkSource(source, child) {
   // Even a stale cross-page link whose block ID matches ours must keep its page.
   intro(doc).content = [
     ['页内', target], ['本页路径', '/p/' + id + target],
+    ['大写标识', '/p/' + id.toUpperCase() + '#b-' + nestedParagraph(doc).attrs.id.toUpperCase()],
     ['另一页', other + '#b-' + intro(child.doc).attrs.id], ['失效的跨页锚点', other + target],
   ].map(([text, href]) => ({
     type: 'text', text, marks: [{ type: 'link', attrs: { href } }],
@@ -236,7 +237,7 @@ try {
   assert.equal(copy.parentId, null)
   const original = bodyAndIds(source.doc), duplicate = bodyAndIds(copy.doc)
   const target = '#b-' + nestedParagraph(copy.doc).attrs.id
-  for (const text of intro(original.body).content.slice(0, 2)) text.marks[0].attrs.href = target
+  for (const text of intro(original.body).content.slice(0, 3)) text.marks[0].attrs.href = target
   assert.deepEqual(duplicate.body, original.body)
   assert.equal(duplicate.ids.size, original.ids.size)
   for (const id of duplicate.ids) assert(!original.ids.has(id))

@@ -608,9 +608,9 @@ export function copyDoc(doc: Doc, sourcePage?: string): Doc {
     node.content?.forEach((c: any) => walk(c, visit))
   }
   walk(result, (n) => {
-    if (n.attrs?.id) {
+    if (typeof n.attrs?.id === 'string' && n.attrs.id) {
       const id = uuid()
-      ids.set(n.attrs.id, id)
+      ids.set(n.attrs.id.toLowerCase(), id)
       n.attrs.id = id
     }
   })
@@ -620,8 +620,9 @@ export function copyDoc(doc: Doc, sourcePage?: string): Doc {
       const href = m.attrs?.href
       if (typeof href !== 'string') continue
       const match = href.match(/^(?:\/p\/([^/#]+))?#b-([\w-]+)$/)
-      if (match && (!match[1] || match[1] === sourcePage) && ids.has(match[2]))
-        m.attrs.href = '#b-' + ids.get(match[2])
+      if (!match || (match[1] && match[1].toLowerCase() !== sourcePage?.toLowerCase())) continue
+      const target = ids.get(match[2].toLowerCase())
+      if (target) m.attrs.href = '#b-' + target
     }
   })
   return result
