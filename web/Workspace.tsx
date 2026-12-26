@@ -94,7 +94,7 @@ function SaveStatus({ writer, hasDrafts }: { writer: Writer; hasDrafts: boolean 
     const refresh = () => {
       const span = label.current
       if (!span || !span.parentElement) return
-      const text = writer.paused ? '已暂停整页保存' : !writer.dirty && hasDrafts ? '有待找回的本机草稿' : writer.status
+      const text = writer.paused && !writer.hasUnprotectedEdits ? '已暂停整页保存' : !writer.dirty && hasDrafts ? '有待找回的本机草稿' : writer.status
       const title = writer.storageError || writer.error || text
       if (span.textContent !== text) span.textContent = text
       if (span.parentElement.title !== title) span.parentElement.title = title
@@ -121,8 +121,10 @@ function SaveAlerts({ writer, busy, downloadDraft, compare, saveCopy }: {
   return <>
     {writer.storageError && (
       <div className="ws-notice" role="alert">
-        {writer.storageError}
-        <button onClick={downloadDraft}>下载草稿</button>
+        <span>{writer.storageError}</span>
+        {writer.hasUnprotectedEdits && '最新修改尚未保存，请下载草稿。'}
+        {writer.hasUnprotectedEdits && <button onClick={() => writer.retryLocal()}>重试本机保存</button>}
+        {writer.dirty && !writer.paused && <button onClick={downloadDraft}>下载草稿</button>}
       </div>
     )}
     {writer.paused && writer.dirty && <div className="ws-notice" role="alert">
@@ -138,7 +140,7 @@ function SaveAlerts({ writer, busy, downloadDraft, compare, saveCopy }: {
     )}
     {!writer.paused && writer.conflict && (
       <div className="ws-notice">
-        {writer.instanceConflict
+        {writer.hasUnprotectedEdits ? '保存版本冲突，请先下载最新修改。' : writer.instanceConflict
           ? '站点已恢复或无法确认草稿来源。已保留本机草稿，请核对两个版本后再保存。'
           : '另一个标签页已保存新版本，本机草稿已保留。'}
         <button onClick={compare}>查看两个版本</button>
@@ -381,9 +383,20 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
     id: string, block?: string, mode: 'push' | 'replace' | 'pop' = 'push',
     { selectedDraft, afterRestore, canSwitch, refresh, directory }: OpenOptions = {},
   ) {
+    let approved: { writer: Writer; seq: number } | undefined
     const canLeave = () => {
       const previous = activeRef.current
-      if (!previous?.room?.dirty || (id === previous.page.id && !refresh && !selectedDraft)) return true
+      if (!previous || (id === previous.page.id && !refresh && !selectedDraft)) return true
+      if (previous.hasUnprotectedEdits && previous.storageError) {
+        if (approved?.writer === previous && approved.seq === previous.seq) return true
+        if (window.confirm('最新修改尚未保存，仅保留在此窗口。确定暂时切页？取消后可下载草稿或重试。')) {
+          approved = { writer: previous, seq: previous.seq }
+          return true
+        }
+        if (mode === 'pop') history.replaceState({}, '', pageUrl(previous.page.id))
+        return false
+      }
+      if (!previous.room?.dirty) return true
       if (previous.room.lost) {
         if (window.confirm('连接已失效，本窗口还有未同步的修改。确定放弃这些修改并离开？')) return true
       } else setError('当前页有未同步的修改，请等待同步完成后再切换。')
@@ -503,7 +516,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
       if (navigator.onLine) writers.current.forEach((w) => w.schedule(0))
     }
     const warn = (e: BeforeUnloadEvent) => {
-      if (!activeRef.current?.room?.dirty) return
+      if (!activeRef.current?.room?.dirty && ![...writers.current.values()].some(w => w.hasUnprotectedEdits)) return
       e.preventDefault()
       e.returnValue = true
     }
@@ -600,6 +613,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
       if (!p) return
       if (modal?.type === 'delete') {
         if (activeRef.current?.room?.dirty) throw new Error('请等待本页同步完成后再移入回收站。')
+        if (atRisk(p).length) throw new Error('请先处理未保存的修改。')
         await api('pages/' + p.id, 'DELETE')
       }
       if (modal?.type === 'rename' || modal?.type === 'move') {
@@ -616,6 +630,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
       if (a) {
         const latest = all.find((p) => p.id === a.page.id)
         if (!latest || latest.deletedAt) {
+          if (a.hasUnprotectedEdits) throw new Error('页面已移除，请下载未保存的草稿。')
           a.stop()
           writers.current.delete(a.page.id)
           activeRef.current = undefined
@@ -781,6 +796,27 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
     logout: '退出登录',
     exchange: '导入与导出',
   }
+  // Recheck at action time as well. A background PUT can fail or recover
+  // while the user is reading a dialog about a different page.
+  function atRisk(root?: Page) {
+    return [...writers.current.values()].filter(w => {
+      if (!w.hasUnprotectedEdits) return false
+      const page = pagesById.get(w.page.id) ?? w.page
+      return !root || page.id === root.id || ancestors(page).some(p => p.id === root.id)
+    })
+  }
+  const background = [...writers.current.values()].filter(w => w !== active)
+  useSyncExternalStore(listener => {
+    const off = background.map(w => w.subscribe(listener))
+    return () => off.forEach(unsubscribe => unsubscribe())
+  }, () => background.filter(w => w.hasUnprotectedEdits).map(w => w.page.id).join(','))
+  const blocking = modal?.type === 'logout' || modal?.type === 'delete'
+    ? atRisk(modal.page) : []
+  const endangered = !modal && background.find(w => w.hasUnprotectedEdits)
+  function returnToDraft(w: Writer) {
+    close()
+    if (w !== active) void open(w.page.id)
+  }
   const parents = current ? ancestors(current) : []
   const parent = parents.at(-1)
   return (
@@ -926,6 +962,10 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
             <Tool name="close" label="关闭提示" click={() => setError('')} />
           </div>
         )}
+        {endangered && <div className="ws-notice" role="alert">
+          「{endangered.page.title}」有未保存的修改，请返回下载草稿或重试。
+          <button onClick={() => returnToDraft(endangered)}>返回处理</button>
+        </div>}
         {!online && !active?.page.live && <div className="ws-notice">离线模式 · 可继续编辑已访问的页面</div>}
         {active?.room?.lost && <div className="ws-notice" role="alert">
           实时协作已变更。{active.room.dirty && <>本窗口有未同步的修改。<button onClick={downloadDraft}>下载草稿</button></>}
@@ -1021,6 +1061,10 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
               {error}
             </p>
           )}
+          {blocking.map(w => <div className="ws-notice" role="alert" key={w.page.id}>
+            「{w.page.title}」有未保存的修改，请先下载草稿或重试。
+            <button onClick={() => returnToDraft(w)}>返回处理</button>
+          </div>)}
           {['new', 'rename', 'move', 'delete'].includes(modal.type) && (
             <form onSubmit={formSubmit}>
               {(modal.type === 'new' || modal.type === 'rename') && (
@@ -1065,7 +1109,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
                 <button type="button" onClick={close}>
                   取消
                 </button>
-                <button className={modal.type === 'delete' ? 'ws-primary ws-destructive' : 'ws-primary'} disabled={busy}>
+                <button className={modal.type === 'delete' ? 'ws-primary ws-destructive' : 'ws-primary'} disabled={busy || blocking.length > 0}>
                   {modal.type === 'delete' ? '移到回收站' : modal.type === 'new' ? '创建' : '确定'}
                 </button>
               </footer>
@@ -1212,14 +1256,15 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
           )}
           {modal.type === 'logout' && (
             <>
-              <p>{active?.room?.dirty ? '本页有未同步的实时修改，请等待同步完成后再退出。' : '尚未同步的本机草稿会保留在此浏览器，再次登录同一账号后可以找回。'}</p>
+              {!blocking.length && <p>{active?.room?.dirty ? '本页有未同步的实时修改，请等待同步完成后再退出。' : '尚未同步的本机草稿会保留在此浏览器，再次登录同一账号后可以找回。'}</p>}
               <footer>
                 <button onClick={close}>取消</button>
                 <button
                   className="ws-primary"
-                  disabled={busy || !!active?.room?.dirty}
+                  disabled={busy || !!active?.room?.dirty || blocking.length > 0}
                   onClick={() =>
                     actionable(async () => {
+                      if (atRisk().length) throw new Error('请先处理未保存的修改。')
                       await api('logout', 'POST')
                       await store([['identity', undefined]])
                       signout()

@@ -223,12 +223,27 @@ export class Writer {
   version: number
   baseInstanceId?: string
   seq: number
-  status: string
+  private localSeq: number
+  private confirmedSeq: number
+  private storageFailed = false
+  get hasUnprotectedEdits() {
+    return !this.page.live && this.dirty && this.seq > Math.max(this.localSeq, this.confirmedSeq)
+  }
+  get storageError() {
+    if (!this.storageFailed) return ''
+    if (!this.dirty) return '已保存到服务器，离线副本未更新'
+    return this.hasUnprotectedEdits ? '本地保存失败' : '本机保存记录未更新'
+  }
+  get status() {
+    if (this.hasUnprotectedEdits) return this.storageFailed ? '最新修改尚未保存' : '正在写入本机'
+    if (this.conflict) return '保存版本冲突'
+    if (!this.dirty) return '已保存到服务器'
+    return this.saving ? '正在保存' : '草稿已存本机'
+  }
   dirty: boolean
   pending?: Pending
   conflict?: Conflict
   error = ''
-  storageError = ''
   saving = false
   private timer?: ReturnType<typeof setTimeout>
   private stopped = false
@@ -316,7 +331,8 @@ export class Writer {
     this.seq = draft?.seq ?? 0
     this.pending = draft?.pending
     this.dirty = !!draft
-    this.status = draft ? '草稿已存本机' : '已保存到服务器'
+    this.localSeq = this.seq
+    this.confirmedSeq = draft ? -1 : this.seq
     this.draftPrefix = 'thinkflow/' + user.id + '/draft/' + page.id + '/'
     this.key = this.draftPrefix + session
   }
@@ -342,19 +358,25 @@ export class Writer {
   private write(entries: [IDBValidKey, any][], fallback?: Draft) {
     // A skipped patch would invalidate subsequent offsets. Repair the entire
     // checkpoint after any failed write, even when later edits were already queued.
+    // Capture the queued edit, never the possibly newer seq at completion.
+    const seq = this.seq
     this.writes = this.writes.then(async () => {
       try {
-        await store(this.storageError && fallback ? [[this.key, fallback]] : entries)
-        if (this.storageError) {
-          this.storageError = ''
+        await store(this.storageFailed && fallback ? [[this.key, fallback]] : entries)
+        this.localSeq = seq
+        if (this.storageFailed) {
+          this.storageFailed = false
           this.notify()
         }
       } catch {
-        this.storageError = '本机存储失败，请立即下载草稿'
+        this.storageFailed = true
         this.notify()
       }
     })
     return this.writes
+  }
+  retryLocal() {
+    if (!this.stopped && this.hasUnprotectedEdits) void this.write([[this.key, this.draft()]])
   }
   editBlocks = (patch: BlockEdit, before: EditorNode, after: EditorNode) => {
     // On drift, checkpoint the visible document instead of replaying an
@@ -370,7 +392,6 @@ export class Writer {
     this.dirty = true
     const snapshot = this.draft()
     const seq = this.seq
-    this.status = this.conflict ? '保存版本冲突' : '正在写入本机'
     this.notify()
     const entries: [IDBValidKey, any][] = []
     // Bound offline replay time. Starting a draft pins its own base in the same
@@ -380,10 +401,7 @@ export class Writer {
       entries.push([[this.key, seq], {seq, at: snapshot.at, patch}])
     } else entries.push([this.key, snapshot])
     void this.write(entries, snapshot).then(() => {
-      if (this.dirty && this.seq === seq && !this.saving && !this.conflict) {
-        this.status = this.storageError ? '本地保存失败' : '草稿已存本机'
-        this.notify()
-      }
+      if (this.dirty && this.seq === seq) this.notify()
     })
     this.schedule()
   }
@@ -411,7 +429,6 @@ export class Writer {
   }
   private compare({ doc, version, instanceId }: Conflict) {
     this.conflict = { doc, version, instanceId }
-    this.status = '保存版本冲突'
   }
   get instanceConflict() {
     return this.unknownBaseline || this.conflict?.instanceId !== this.baseInstanceId
@@ -426,7 +443,6 @@ export class Writer {
       const seq = this.seq
       await this.writes
       if (this.stopped || this.seq !== seq || this.saving || !this.dirty) return
-      this.status = this.storageError ? '本地保存失败' : '草稿已存本机'
       this.notify()
       return
     }
@@ -454,7 +470,6 @@ export class Writer {
         // acknowledgement must retry the same key, payload and baseline.
         await this.write([[this.key, this.draft()]])
         if (this.paused || this.stopped) return
-        this.status = '正在保存'
         this.notify()
         const body = request.patch ? { ...request, doc: undefined } : request
         try {
@@ -485,7 +500,7 @@ export class Writer {
       this.version = result.version
       this.page = latest ?? { ...this.page, doc: request.doc, version: result.version, outline: undefined }
       this.dirty = this.seq !== request.seq
-      this.status = this.dirty ? '草稿已存本机' : '已保存到服务器'
+      this.confirmedSeq = request.seq
       if (latest && this.dirty) {
         this.compare(latest)
       } else if (latest) {
@@ -510,7 +525,6 @@ export class Writer {
           this.pending = undefined
           await this.write([[this.key, this.draft()]])
         }
-        this.status = e instanceof HttpError ? '保存失败' : '草稿已存本机'
         this.error = e instanceof HttpError ? e.message : '网络不可用，恢复连接后重试'
       }
     } finally {

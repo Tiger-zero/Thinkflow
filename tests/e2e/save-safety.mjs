@@ -1,4 +1,5 @@
 // Use a disposable workspace. Each case gets its own document and IndexedDB.
+import { readFile } from 'node:fs/promises'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { after, test } from 'node:test'
@@ -341,4 +342,156 @@ test('直达正文与目录并发读取，目录拒绝时不打开缓存，后�
   await page.locator('.ws-page-link[aria-current=page]').waitFor()
   assert.equal(await editor.textContent(), '后续导航')
   assert.equal(new URL(page.url()).pathname, '/p/' + other.id)
+})
+
+// Keep the network and the cache independently controllable. In particular,
+// navigator.onLine stays true when a PUT fails after editing.
+async function failDraftStorage(page, id) {
+  await page.evaluate(id => {
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function(value, key) {
+      if (String(key).includes('/draft/' + id + '/'))
+        throw new DOMException('配额已满', 'QuotaExceededError')
+      return put.call(this, value, key)
+    }
+  }, id)
+}
+
+async function downloadText(page) {
+  const [download] = await Promise.all([
+    page.waitForEvent('download'), page.getByRole('button', { name: '下载草稿', exact: true }).click(),
+  ])
+  const data = JSON.parse(await readFile(await download.path(), 'utf8'))
+  return data.doc.content[0].content[0].text
+}
+
+async function doubleFailure({ page, id, path, append, button }) {
+  await failDraftStorage(page, id)
+  await page.route('**/api/' + path + '/content', route => route.abort('failed'))
+  await append('最后一笔')
+  await button('重试保存').waitFor()
+}
+
+test('本机和网络都失败时，真实提示末笔未保存并可下载', async t => {
+  const f = await fixture(t, '原文')
+  await doubleFailure(f)
+  await f.server(['原文'], 1)
+  assert.equal(await downloadText(f.page), '原文最后一笔')
+  assert.match(await f.page.locator('.ws-status').innerText(), /最新修改尚未保存/)
+  assert(await f.page.evaluate(() => !dispatchEvent(new Event('beforeunload', {cancelable: true}))))
+  await f.page.unroute('**/api/' + f.path + '/content')
+  await f.button('重试保存').click()
+  await f.saved()
+  await f.server(['原文最后一笔'], 2)
+  assert(await f.page.evaluate(() => dispatchEvent(new Event('beforeunload', {cancelable: true}))))
+})
+
+test('服务器确认后本机更新失败，只提示离线副本未更新', async t => {
+  const { page, id, append, saved, server } = await fixture(t, '原文')
+  await page.evaluate(id => {
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function(value, key) {
+      if (String(key).endsWith('/page/' + id)) throw new DOMException('配额已满', 'QuotaExceededError')
+      return put.call(this, value, key)
+    }
+  }, id)
+  await append('服务端确认')
+  await saved()
+  await server(['原文服务端确认'], 2)
+  const notice = page.locator('.ws-notice[role=alert]')
+  await notice.waitFor()
+  assert.match(await notice.innerText(), /离线副本未更新/)
+  assert.doesNotMatch(await notice.innerText(), /请立即下载|尚未保存/)
+  assert(await page.evaluate(() => dispatchEvent(new Event('beforeunload', {cancelable: true}))))
+})
+
+test('旧回执不能确认本机写入失败的新输入', async t => {
+  const { page, path, id, append, button, server } = await fixture(t, '甲')
+  const first = Promise.withResolvers()
+  await page.route('**/api/' + path + '/content', route => first.resolve(route), {times: 1})
+  await append('乙')
+  const held = await first.promise
+  const ack = await held.fetch()
+  assert.equal(ack.status(), 200)
+  await failDraftStorage(page, id)
+  await append('丙')
+  await button('下载草稿').waitFor()
+  await page.route('**/api/' + path + '/content', route => route.abort('failed'))
+  await held.fulfill({ response: ack })
+  await button('重试保存').waitFor()
+  await server(['甲乙'], 2)
+  assert.equal(await downloadText(page), '甲乙丙')
+  assert.match(await page.locator('.ws-status').innerText(), /最新修改尚未保存/)
+})
+
+test('后台页退出与删除上级目录前列出未保存内容，取消后可找回', async t => {
+  const f = await fixture(t, '原文')
+  const { page, api, id, button, path } = f
+  const title = '目录' + randomUUID()
+  const parent = await api('pages', 'POST', {title})
+  await api(path, 'PATCH', { parentId: parent.id })
+  const sourceTitle = (await api(path)).title
+  await page.reload()
+  await f.ready()
+  await doubleFailure(f)
+  const destructive = []
+  page.on('request', r => {
+    if (r.url().endsWith('/api/logout') || r.method() === 'DELETE') destructive.push(r.url())
+  })
+  const prompts = []
+  page.on('dialog', async dialog => {
+    prompts.push(dialog.message())
+    if (prompts.length === 1) await dialog.dismiss()
+    else await dialog.accept()
+  })
+  const leave = () => page.evaluate(id => {
+    history.pushState({}, '', '/p/' + id)
+    dispatchEvent(new PopStateEvent('popstate'))
+  }, parent.id)
+  await leave()
+  assert.equal(prompts.length, 1)
+  assert.match(prompts[0], /未保存/)
+  assert.equal(new URL(page.url()).pathname, '/p/' + id)
+  await leave()
+  await page.locator('.ws-doc-heading').getByText(title, {exact:true}).waitFor()
+  assert.equal(prompts.length, 2)
+  assert(await page.evaluate(() => !dispatchEvent(new Event('beforeunload', {cancelable: true}))))
+  const dialog = page.getByRole('dialog')
+  await button('更多操作').click()
+  await button('工作区设置').click()
+  await button('退出登录').click()
+  await dialog.getByText(/未保存/).first().waitFor()
+  assert((await dialog.innerText()).includes(sourceTitle))
+  assert.equal(await dialog.getByRole('button', {name:'退出登录',exact:true}).isEnabled(), false)
+  await dialog.getByText('取消', {exact:true}).click()
+  const sidebar = page.locator('.ws-sidebar')
+  await sidebar.getByRole('button', { name:title, exact:true }).hover()
+  await button('管理「' + title + '」').click()
+  await button('移到回收站').click()
+  await dialog.getByText(/未保存/).first().waitFor()
+  assert((await dialog.innerText()).includes(sourceTitle))
+  assert.equal(await dialog.getByRole('button', {name:'移到回收站'}).isEnabled(), false)
+  await dialog.getByText('取消', {exact:true}).click()
+  assert.deepEqual(destructive, [])
+  await navigate(page, id, '原文最后一笔')
+  assert.equal(await downloadText(page), '原文最后一笔')
+})
+
+test('离线存储空间恢复后可手动补存最后一笔，无需再输入', async t => {
+  const { page, button, id, append, server, editor, ready } = await fixture(t, '原文')
+  await page.evaluate(() => { window.originalPut = IDBObjectStore.prototype.put })
+  await failDraftStorage(page, id)
+  await page.context().setOffline(true)
+  await append('末笔')
+  await button('下载草稿').waitFor()
+  await page.evaluate(() => { IDBObjectStore.prototype.put = window.originalPut })
+  await button('重试本机保存').click()
+  await page.locator('.ws-status').getByText('草稿已存本机', { exact: true }).waitFor()
+  assert(await page.evaluate(() => dispatchEvent(new Event('beforeunload', {cancelable: true}))))
+  await page.context().setOffline(false)
+  await page.reload()
+  await ready()
+  assert.equal(await editor.textContent(), '原文末笔')
+  await page.locator('.ws-status').getByText('已保存到服务器', { exact: true }).waitFor()
+  await server(['原文末笔'], 2)
 })
