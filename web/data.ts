@@ -13,9 +13,19 @@ export type Page = {
   deletedAt: string | null
   position: number
 }
-export type Snapshot = Page & { instanceId: string; doc: Doc; live?: boolean; outline?: { id: string; level: number; text: string }[] }
+export type Snapshot = Page & { cacheGeneration?: string; instanceId: string; doc: Doc; live?: boolean; outline?: { id: string; level: number; text: string }[] }
 export type RoomState = { dirty: boolean; lost: boolean; ready: boolean; version: number; currentDoc: () => Doc }
-export type User = { id: string; username: string }
+export type User = { id: string; username: string; instanceId?: string }
+
+// The workspace installs this policy once per authenticated session. Keep HTTP
+// and IndexedDB primitives independent of the higher-level cache module.
+type PagePolicy = {
+  start: (id: string) => (status: number, page?: Snapshot) => Promise<void>
+  mayStore: (key: string, page: Snapshot) => boolean
+}
+let pagePolicy: PagePolicy | undefined
+export function setPagePolicy(policy: PagePolicy) { pagePolicy = policy }
+
 export const emptyDoc = (): Doc => ({ type: 'doc', content: [{ type: 'paragraph' }] })
 export class HttpError extends Error {
   constructor(
@@ -31,16 +41,30 @@ export function rejectedPatch(error: unknown) {
   return error instanceof HttpError && (error.status === 400 || error.status === 413)
 }
 export async function api<T = any>(path: string, method = 'GET', data?: any, signal?: AbortSignal): Promise<T> {
+  // Only a full GET can establish that the page is gone. In particular,
+  // /blocks/:id, history, and the private-library filter have other semantics.
+  const id = method === 'GET' && /^pages\/([a-f0-9-]{36})$/i.exec(path)?.[1]
+  const check = id ? pagePolicy?.start(id.toLowerCase()) : undefined
   const file = data instanceof FormData
   const response = await fetch('/api/' + path, {
     method,
     signal,
     cache: 'no-store',
     credentials: 'same-origin',
+    redirect: check ? 'manual' : 'follow',
     headers: data !== undefined && !file ? { 'Content-Type': 'application/json' } : undefined,
     body: data === undefined ? undefined : file ? data : JSON.stringify(data),
   })
-  if (!response.ok) throw new HttpError(response.status, (await response.json().catch(() => null)) ?? {})
+  if (!response.ok) {
+    await check?.(response.status)
+    throw new HttpError(response.status, (await response.json().catch(() => null)) ?? {})
+  }
+  if (check) {
+    const page = await response.json()
+    signal?.throwIfAborted()
+    await check(response.status, page)
+    return page
+  }
   if (response.status === 204) return {} as T
   // A truncated success response must never acknowledge a save or a cleanup.
   return response.json()
@@ -151,7 +175,9 @@ export async function store(entries: [IDBValidKey, any][]) {
       for (const [key, value] of entries) {
         if (typeof key === 'string' && key.includes('/draft/')) items.delete(patchKeys(key))
         if (value === undefined) items.delete(key)
-        else items.put(value, key)
+        else if (typeof key !== 'string' || !key.includes('/page/') || pagePolicy?.mayStore(key, value)) {
+          items.put(value, key)
+        }
       }
     } catch (error) {
       tx.abort()

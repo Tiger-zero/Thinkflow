@@ -9,6 +9,7 @@ import {
   useSyncExternalStore,
   type FormEvent,
 } from 'react'
+import { acceptPage, allowed, endPageSession, onDenied, pageScope, readAllowed } from './pageCache'
 import { ThemePicker } from './Theme'
 import {CommentBubbles} from './CommentBubbles'
 import Trash from './Trash'
@@ -152,7 +153,10 @@ function SaveAlerts({ writer, busy, downloadDraft, compare, saveCopy }: {
   </>
 }
 
-export default function Workspace({ user, signout }: { user: User; signout: () => void }) {
+export default function Workspace({ user, signout, expired, cacheWarning }: {
+  user: User; signout: () => void; expired: boolean; cacheWarning: boolean
+}) {
+  const [unsynced, setUnsynced] = useState<{title:string; doc:Doc}[]>()
   const [mindMap, setMindMap] = useState<{doc:Doc,title:string}>()
   const [library, setLibrary] = useState(false)
   const [presentation, setPresentation] = useState<{doc:Doc,title:string}>()
@@ -272,7 +276,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
     setMenu('')
     setMobileNav(false)
     const writer = activeRef.current
-    const local = writer?.page.id === id ? {...writer.page, doc:writer.room?.currentDoc() ?? writer.doc} : undefined
+    const local = writer?.page.id === id && allowed(pageScope(writer.user.id, id), writer.page) ? {...writer.page, doc:writer.room?.currentDoc() ?? writer.doc} : undefined
     rememberReadingPosition()
     setOutlineDrawerOpen(false)
     setReference({id,block,file,local:file?undefined:local,seq:performance.now()})
@@ -434,16 +438,20 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
         const snapshot = api<Snapshot>('pages/' + id).catch(e => {
           if (afterRestore || refresh || !(e instanceof TypeError)) throw e
           fromCache = true
-          return read<Snapshot>(key)
+          return readAllowed(pageScope(user.id, id))
         })
         // A direct link starts both reads immediately. A rejected directory
         // must still prevent caching the response or opening a local draft.
         const [page] = await Promise.all([snapshot, directory])
         if (counter !== request.current) return
         if (!page) throw new Error('本机还没有这个页面的离线副本')
-        if (!fromCache) await store([[key, page]]).catch(() => {})
+        if (!fromCache) await acceptPage(pageScope(user.id, id), page)
         if (counter !== request.current) return
         const next = await Writer.open(user, page, selectedDraft)
+        if (!allowed(pageScope(user.id, id), page)) {
+          next.stop()
+          throw new Error('页面不存在或无权查看。')
+        }
         if (!fromCache) next.checkBaseline()
         if (counter !== request.current || (canSwitch && !canSwitch()) || (!confirmed && !canLeave())) {
           next.stop()
@@ -509,6 +517,28 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
       if (counter === request.current) setLoading(false)
     }
   }, [user, manage, releaseInactive])
+  // Stop automatic retries under the new cookies. Take the recovery copy
+  // before unmounting the editor: a room may no longer expose its doc later.
+  useLayoutEffect(() => {
+    if (!expired) return
+    request.current++
+    const copies = [...writers.current.values()].filter(w => w.dirty || w.room?.dirty)
+      .map(w => ({title:w.page.title, doc:w.room?.currentDoc() ?? w.doc}))
+    writers.current.forEach(w => w.stop())
+    if (copies.length) setUnsynced(copies)
+    else signout()
+  }, [expired])
+  useEffect(() => onDenied(id => {
+    const w = writers.current.get(id)
+    if (!w || w.dirty || w.saving || w.pending || w.conflict || w.room?.dirty || allowed(pageScope(user.id, id), w.page)) return
+    if (w === activeRef.current) {
+      activeRef.current = undefined
+      setActive(undefined)
+      setError('页面不存在或无权查看。')
+    }
+    writers.current.delete(id)
+    w.stop()
+  }), [user.id])
   useEffect(() => {
     const initial = request.current
     const deep = location.pathname.match(/^\/p\/([^/]+)\/?$/)?.[1]
@@ -808,12 +838,12 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
     }
   }
   function downloadDraft() {
-    if (!active) return
-    const url = URL.createObjectURL(
-      new Blob([JSON.stringify({ title: active.page.title, doc: active.room?.currentDoc() ?? active.doc })], { type: 'application/json' }),
-    )
+    if (active) download(active.page.title, active.room?.currentDoc() ?? active.doc)
+  }
+  function download(title: string, doc: Doc) {
+    const url = URL.createObjectURL(new Blob([JSON.stringify({title, doc})], {type:'application/json'}))
     const a = document.createElement('a')
-    a.download = active.page.title + '.草稿.json'
+    a.download = title + '.草稿.json'
     a.href = url
     a.click()
     setTimeout(() => URL.revokeObjectURL(url), 3000)
@@ -860,6 +890,11 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
     close()
     if (w !== active) void open(w.page.id)
   }
+  if (unsynced) return <main className="ws-loading">
+    <p role="alert">登录已失效。请先下载未同步的草稿，再重新登录。</p>
+    {unsynced.map(({title, doc}, i) => <button key={i} onClick={() => download(title, doc)}>下载草稿「{title}」</button>)}
+    <button onClick={() => { if (window.confirm('未下载的修改可能丢失，确定离开并重新登录？')) signout() }}>重新登录</button>
+  </main>
   const parents = current ? ancestors(current) : []
   const parent = parents.at(-1)
   return (
@@ -1009,6 +1044,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
           「{endangered.page.title}」有未保存的修改，请返回下载草稿或重试。
           <button onClick={() => returnToDraft(endangered)}>返回处理</button>
         </div>}
+        {cacheWarning && <div className="ws-notice" role="alert">无法保存访问限制。当前会话已停用该页离线副本，请检查浏览器存储空间。</div>}
         {!online && !active?.page.live && <div className="ws-notice">离线模式 · 可继续编辑已访问的页面</div>}
         {active?.room?.lost && <div className="ws-notice" role="alert">
           实时协作已变更。{active.room.dirty && <>本窗口有未同步的修改。<button onClick={downloadDraft}>下载草稿</button></>}
@@ -1316,7 +1352,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
                     actionable(async () => {
                       if (atRisk().length) throw new Error('请先处理未保存的修改。')
                       await api('logout', 'POST')
-                      await store([['identity', undefined]])
+                      await endPageSession()
                       signout()
                     })
                   }

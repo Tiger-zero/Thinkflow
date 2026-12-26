@@ -3,7 +3,8 @@ import type { Editor, JSONContent } from '@tiptap/core'
 import type { Node } from '@tiptap/pm/model'
 import { NodeSelection, Plugin, PluginKey } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
-import { read, type Snapshot, type Page } from '../data'
+import { HttpError, type Page } from '../data'
+import { loadPage, onDenied } from '../pageCache'
 import { hostedImage, validHref } from './schema'
 import { blockOffset } from './sections'
 import { Icon } from './icons'
@@ -94,19 +95,10 @@ async function summarize({editor, pageId, userId, pages}: Props, {id, block}: Re
     const pos = blockOffset(doc,block)
     if (pos !== null) target = doc.nodeAt(pos)?.toJSON()
   } else {
-    let snapshot: Snapshot | undefined
-    try {
-      const response = await fetch('/api/pages/' + id, { cache: 'no-store', redirect: 'manual', signal })
-      // A denial or deletion must never be bypassed by a cached copy.
-      if (!response.ok) return [401,403,404].includes(response.status) ? missing : {text: '暂时无法读取页面。'}
-      snapshot = await response.json()
-    } catch (error) {
-      if (!(error instanceof TypeError) || signal.aborted) throw error
-      snapshot = await read<Snapshot>(userId + '/page/' + id)
-      if (!snapshot) return {text: '当前离线，本机没有此页面的副本。'}
-      offline = true
-    }
-    if (!snapshot || snapshot.id !== id || snapshot.deletedAt) return missing
+    const result = await loadPage(userId, id, signal)
+    const snapshot = result.page
+    if (!snapshot) return {text: '当前离线，本机没有此页面的副本。'}
+    offline = result.offline
     target = block ? findBlock(snapshot.doc,block) : snapshot.doc
     title = snapshot.title
   }
@@ -122,11 +114,18 @@ function ReferenceCard({anchor, target, props, close}: {
   useEffect(() => {
     const controller = new AbortController()
     const signal = controller.signal
+    const missing = {text:'页面不存在或无权查看。'}
+    const unsubscribe = onDenied(id => {
+      if (id === target.id) setSummary(missing)
+    })
     summarize(props, target, signal).then(
       value => { if (!signal.aborted) setSummary(value) },
-      () => { if (!signal.aborted) setSummary({text:'暂时无法读取页面。'}) },
+      e => {
+        if (!signal.aborted) setSummary(e instanceof HttpError && [401,403,404].includes(e.status)
+          ? missing : {text:'暂时无法读取页面。'})
+      },
     )
-    return () => controller.abort()
+    return () => { unsubscribe(); controller.abort() }
   }, [editor, pageId, userId, pages, target.id, target.block])
   useLayoutEffect(() => {
     const el = card.current!, box = anchor.getBoundingClientRect()

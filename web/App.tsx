@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { api, HttpError, read, store, type User } from './data'
+import { beginPageSession, endPageSession } from './pageCache'
 import { Brand, Tool } from './Controls'
 import { feature } from './feature'
 import writing from './writing.svg?inline'
@@ -104,18 +105,26 @@ function Login({ initialSetup, connected }: { initialSetup: boolean; connected: 
 export default function App({ prepareOffline }: { prepareOffline: () => void }) {
   const [user, setUser] = useState<User | null | undefined>(),
     [setup, setSetup] = useState(false),
+    [expired, setExpired] = useState(false),
+    [warning, setWarning] = useState(false),
     [failure, setFailure] = useState('')
   const bootstrap = useCallback(async () => {
     setFailure('')
+    const connect = (user: User, offline = false) => {
+      setExpired(false)
+      setWarning(false)
+      beginPageSession(user, () => setExpired(true), () => setWarning(true), offline)
+      setUser(user)
+    }
     try {
       const u = await api<User>('me')
       setSetup(false)
-      setUser(u)
+      connect(u)
       prepareOffline()
       await store([['identity', u]]).catch(() => {})
     } catch (e) {
       if (e instanceof HttpError && e.status === 401) {
-        await store([['identity', undefined]]).catch(() => {})
+        await endPageSession()
         try {
           const { required } = await api<{ required: boolean }>('setup')
           setSetup(required)
@@ -126,7 +135,7 @@ export default function App({ prepareOffline }: { prepareOffline: () => void }) 
         return
       }
       const cached = e instanceof TypeError && (await read<User>('identity').catch(() => undefined))
-      if (cached) setUser(cached)
+      if (cached) connect(cached, true)
       else setFailure('无法连接工作区，请检查网络后重试。')
     }
   }, [prepareOffline])
@@ -143,5 +152,5 @@ export default function App({ prepareOffline }: { prepareOffline: () => void }) 
     )
   if (user === undefined) return loading
   if (!user) return <Login initialSetup={setup} connected={bootstrap} />
-  return <Workspace key={user.id} user={user} signout={() => setUser(null)} />
+  return <Workspace key={user.id} user={user} expired={expired} cacheWarning={warning} signout={() => setUser(null)} />
 }

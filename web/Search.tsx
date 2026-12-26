@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { api, cachedPages, type Page } from './data'
+import { api, type Page } from './data'
+import { allowedPages, onDenied } from './pageCache'
 import { offlineHits, searchDelay, titleHit, type Hit } from './searchResults'
 export { plain } from './searchResults'
 import { Icon } from './icons'
@@ -40,7 +41,7 @@ async function searchWorkspace(
     if (filter) throw new Error('离线副本缺少完整时间记录，联网后可按日期筛选。')
   }
   const byId = new Map(pages.map(page => [page.id, page]))
-  const hits = await offlineHits(cachedPages(userId, byId, signal), byId, query, signal,
+  const hits = await offlineHits(allowedPages(userId, byId, signal), byId, query, signal,
     hits => progress({ query, filter, root, hits, offline: true, partial: true }))
   return { query, filter, root, hits, offline: true }
 }
@@ -127,7 +128,14 @@ export default function Search({ initialQuery, currentId, userId, pages: allPage
     if (!fetchHits) return
     const controller = new AbortController()
     const { signal } = controller
-    const publish = (next: Response) => { if (!signal.aborted) setResponse(next) }
+    const denied = new Set<string>()
+    const unsubscribe = onDenied(id => {
+      denied.add(id)
+      setResponse(prev => prev && {...prev, hits:prev.hits.filter(hit => hit.pageId !== id)})
+    })
+    const publish = (next: Response) => {
+      if (!signal.aborted) setResponse(denied.size ? {...next, hits:next.hits.filter(hit => !denied.has(hit.pageId))} : next)
+    }
     const timer = setTimeout(async () => {
       try {
         publish(await searchWorkspace(userId, pages, query, filter, root, signal, publish))
@@ -136,6 +144,7 @@ export default function Search({ initialQuery, currentId, userId, pages: allPage
       }
     }, searchDelay(query))
     return () => {
+      unsubscribe()
       controller.abort()
       clearTimeout(timer)
     }

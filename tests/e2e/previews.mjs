@@ -1,6 +1,7 @@
-// Run against a disposable account. Only the denial response is simulated.
+// Run against a disposable account. Intercept full-page reads to simulate permission changes and races.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { after, test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { diagram } from './manual.mjs'
@@ -58,7 +59,7 @@ async function fixture(t, mobile = false) {
     paragraph('外部地址', 'https://example.org/path'), paragraph('无效引用', '/p/' + randomUUID()),
     local, ...Array.from({length: 23}, (_,i) => paragraph('正文 ' + i)),
     {type:'image', attrs:{src:'/api/assets/'+assetId, assetId, alt:'结构图'}},
-    paragraph('页尾引用',href),
+    paragraph('页尾引用',href), paragraph('失效块', '/p/' + target + '#b-' + randomUUID()),
   ])
   const source = '/p/' + id
   await page.goto(source)
@@ -66,7 +67,7 @@ async function fixture(t, mobile = false) {
   const link = editor.getByText('引用来源',{exact:true})
   await link.waitFor()
   return {
-    page, context, editor, link, source, href, target, img:editor.getByAltText('结构图'),
+    page, context, editor, link, source, href, target, api, img:editor.getByAltText('结构图'),
     card:page.getByRole('region',{name:'链接预览'}), dialog:page.getByRole('dialog',{name:'图片预览'}),
     version: async () => (await api('pages/' + id)).version,
   }
@@ -115,6 +116,173 @@ test('离线预览只读当前用户已有快照，服务端拒绝后不回退�
   await link.hover()
   await card.getByText('页面不存在或无权查看。').waitFor()
   assert(!(await card.innerText()).includes('来源段落'))
+  await page.keyboard.press('Escape')
+  await page.mouse.move(0, 0)
+  await card.waitFor({state:'hidden'})
+  await page.unroute('**/api/pages/' + target)
+  await context.setOffline(true)
+  await link.hover()
+  await card.getByText(/离线副本|本机没有此页面的副本|页面不存在或无权查看/).first().waitFor()
+  assert.doesNotMatch(await card.innerText(), /来源段落的内容/)
+})
+
+async function dismissPreview(page, card) {
+  await page.keyboard.press('Escape')
+  await page.mouse.move(0,0)
+  await card.waitFor({state:'hidden'})
+}
+
+test('另一窗口整页 404 后，旧请求、参考页、离线搜索和正文均不能恢复旧副本，重新授权仅显示新版', async t => {
+  const {page, context, editor, link, card, target, source, api} = await fixture(t)
+  const path = '**/api/pages/' + target
+  const old = await api('pages/' + target)
+  const other = await context.newPage()
+  other.setDefaultTimeout(9000)
+  await other.goto('/p/' + target)
+  await other.locator('.tiptap').getByText('来源段落的内容').waitFor()
+  await other.goto(source)
+  const otherLink = other.locator('.tiptap').getByText('引用来源',{exact:true})
+  await otherLink.waitFor()
+  const pending = Promise.withResolvers()
+  await page.route(path, route => pending.resolve(route), {times:1})
+  await Promise.all([page.waitForRequest(path), link.hover()])
+  await other.route(path, route => route.fulfill({status:404,json:{message:'页面不存在'}}), {times:1})
+  await otherLink.hover()
+  await other.getByRole('region',{name:'链接预览'}).getByText(/页面不存在或无权查看/).waitFor()
+  await (await pending.promise).fulfill({json:old})
+  await card.getByText(/来源段落的内容|页面不存在或无权查看/).waitFor()
+  assert.doesNotMatch(await card.innerText(), /来源段落的内容/)
+  await dismissPreview(page, card)
+  await context.setOffline(true)
+  const entry = page.locator('.ws-page-link').filter({hasText:old.title})
+  await entry.click({modifiers:['Alt']})
+  const side = page.locator('.ws-reference')
+  await side.getByText(/没有此页面的副本|无权查看/).waitFor()
+  assert.doesNotMatch(await side.innerText(), /来源段落的内容/)
+  await side.getByRole('button',{name:'关闭参考页'}).click()
+  await page.keyboard.press('Control+k')
+  await page.getByRole('searchbox',{name:'搜索页名或正文'}).fill('来源段落的内容')
+  await page.getByText('离线搜索仅包含本机已访问的页面').waitFor()
+  await page.getByText('未找到相关页面').waitFor()
+  await page.getByRole('dialog').getByRole('button',{name:'关闭',exact:true}).click()
+  await entry.click()
+  await page.getByText(/本机还没有这个页面的离线副本|无权查看/).waitFor()
+  assert.doesNotMatch(await editor.innerText(), /来源段落的内容/)
+  await context.setOffline(false)
+  const doc = old.doc
+  doc.content[1].content[0].text = '重新授权的段落'
+  const saved = await context.request.put('/api/pages/' + target + '/content', {
+    data:{key:randomUUID(), baseVersion:old.version, baseInstanceId:old.instanceId, doc},
+  })
+  assert(saved.ok())
+  await link.hover()
+  await card.getByText('重新授权的段落').waitFor()
+  await dismissPreview(page, card)
+  await context.setOffline(true)
+  await link.hover()
+  await card.getByText('离线副本').waitFor()
+  await card.getByText('重新授权的段落').waitFor()
+  assert.doesNotMatch(await card.innerText(), /来源段落的内容/)
+})
+
+test('单块缺失和主动取消预览不隔离整页', async t => {
+  const {page, context, editor, link, card, target, source} = await fixture(t)
+  await page.goto('/p/' + target)
+  await editor.getByText('来源段落的内容').waitFor()
+  await page.goto(source)
+  await editor.getByText('失效块').hover()
+  await card.getByText('来源内容块已移除。').waitFor()
+  await dismissPreview(page, card)
+  const path = '**/api/pages/' + target
+  const pending = Promise.withResolvers()
+  await page.route(path, route => pending.resolve(route), {times:1})
+  await Promise.all([page.waitForRequest(path), link.hover()])
+  await dismissPreview(page, card)
+  await (await pending.promise).abort('aborted')
+  await context.setOffline(true)
+  await link.hover()
+  await card.getByText('离线副本').waitFor()
+  await card.getByText('来源段落的内容').waitFor()
+})
+
+test('无法持久化拒绝标记时提示并在当前会话停用该页离线副本', async t => {
+  const {page, context, editor, link, card, target, source} = await fixture(t)
+  await page.goto('/p/' + target)
+  await editor.getByText('来源段落的内容').waitFor()
+  await page.goto(source)
+  await link.waitFor()
+  await page.evaluate(() => {
+    const full = () => { throw new DOMException('quota','QuotaExceededError') }
+    IDBObjectStore.prototype.put = IDBObjectStore.prototype.delete = Storage.prototype.setItem = full
+  })
+  await page.route('**/api/pages/' + target, route => route.fulfill({status:403,json:{}}), {times:1})
+  await link.hover()
+  await card.getByText(/页面不存在或无权查看/).waitFor()
+  await page.getByRole('alert').filter({hasText:/离线副本/}).waitFor()
+  await dismissPreview(page,card)
+  await context.setOffline(true)
+  await link.hover()
+  await card.getByText(/没有此页面的副本|无权查看/).waitFor()
+  assert.doesNotMatch(await card.innerText(), /来源段落的内容/)
+})
+
+test('整页 401 使会话失效，重新登录同一实例后仍可使用未拒绝的离线副本', async t => {
+  const {page, context, editor, link, card, target, source, api} = await fixture(t)
+  await page.goto('/p/' + target)
+  await editor.getByText('来源段落的内容').waitFor()
+  await page.goto(source)
+  await page.route('**/api/pages/' + target, route => route.fulfill({status:401,json:{}}), {times:1})
+  await link.hover()
+  await page.getByRole('heading',{name:'登录文档工作区'}).waitFor()
+  await page.reload()
+  await link.waitFor()
+  assert.equal((await api('me')).instanceId, (await api('pages/' + target)).instanceId)
+  await context.setOffline(true)
+  await link.hover()
+  await card.getByText('离线副本').waitFor()
+  await card.getByText('来源段落的内容').waitFor()
+})
+
+test('整页 401 时能下载尚未写入本机的最后一笔草稿', async t => {
+  const {page, context, editor, link, card, target} = await fixture(t)
+  await context.setOffline(true)
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function(value, key) {
+      if (String(key).includes('/draft/')) throw new DOMException('quota','QuotaExceededError')
+      return put.call(this, value, key)
+    }
+  })
+  await editor.getByText('本页目标',{exact:true}).click()
+  await page.keyboard.press('End')
+  await page.keyboard.insertText('未写入的末笔')
+  await page.getByText('本地保存失败', {exact:true}).waitFor()
+  await page.route('**/api/pages/' + target, route => route.fulfill({status:401,json:{}}), {times:1})
+  await link.hover()
+  await page.getByText(/登录已失效/).waitFor()
+  await card.waitFor({state:'hidden'})
+  const [backup] = await Promise.all([
+    page.waitForEvent('download'), page.getByRole('button',{name:/下载草稿/}).click(),
+  ])
+  const {doc} = JSON.parse(await readFile(await backup.path(), 'utf8'))
+  assert(doc.content.some(node => node.content?.some(child => child.text?.endsWith('未写入的末笔'))))
+})
+
+test('同账号换实例后，旧实例的正文不能从离线预览中出现', async t => {
+  const {page, context, editor, link, card, target, source, api} = await fixture(t)
+  await page.goto('/p/' + target)
+  await editor.getByText('来源段落的内容').waitFor()
+  const me = await api('me')
+  const current = await api('pages/' + source.split('/').pop())
+  const instanceId = randomUUID()
+  await page.route('**/api/me', route => route.fulfill({json:{...me,instanceId}}))
+  await page.route('**/api/pages/' + current.id, route => route.fulfill({json:{...current,instanceId}}))
+  await page.goto(source)
+  await link.waitFor()
+  await context.setOffline(true)
+  await link.hover()
+  await card.getByText(/离线副本|本机没有此页面的副本|页面不存在或无权查看/).first().waitFor()
+  assert.doesNotMatch(await card.innerText(), /来源段落的内容/)
 })
 
 test('底部链接的预览向上展开，点击定位原文跳到来源块', async t => {

@@ -1,5 +1,6 @@
 import {useEffect, useLayoutEffect, useRef, useState, type MouseEvent} from 'react'
-import {api, read, type Snapshot} from './data'
+import type {Snapshot} from './data'
+import {loadPage, onDenied} from './pageCache'
 import {Tool} from './Controls'
 import {feature} from './feature'
 
@@ -26,28 +27,23 @@ export default function ReferencePane({target, userId, mobile, close, back, swap
   const [error, setError] = useState('')
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {
-    if (local || target.file) return
-    let current = true
-    async function load() {
-      let page: Snapshot | undefined, cached = false
-      try {
-        page = await api<Snapshot>('pages/' + id)
-      } catch (e) {
-        // Never use the cache after a server-side deletion or denial.
-        if (!(e instanceof TypeError)) throw e
-        page = await read<Snapshot>(userId + '/page/' + id)
-        if (!page) throw new Error('当前离线，本机没有此页面的副本。')
-        cached = true
-      }
-      if (!current) return
-      if (page.id !== id || page.deletedAt) throw new Error('页面不存在或无权查看。')
-      setOffline(cached)
-      setSnapshot(page)
-    }
-    load().catch(e => {
-      if (current) setError(e instanceof Error ? e.message : '暂时无法读取参考页')
+    if (target.file) return
+    const controller = new AbortController()
+    const {signal} = controller
+    const unsubscribe = onDenied(pageId => {
+      if (pageId !== id) return
+      setSnapshot(undefined)
+      setError('页面不存在或无权查看。')
     })
-    return () => { current = false }
+    if (!local) loadPage(userId, id, signal).then(({page, offline}) => {
+      if (signal.aborted) return
+      if (!page) return setError('当前离线，本机没有此页面的副本。')
+      setOffline(offline)
+      setSnapshot(page)
+    }).catch(e => {
+      if (!signal.aborted) setError(e instanceof Error ? e.message : '暂时无法读取参考页')
+    })
+    return () => { unsubscribe(); controller.abort() }
   }, [id, local, userId])
   useLayoutEffect(() => {
     const el = dialog.current

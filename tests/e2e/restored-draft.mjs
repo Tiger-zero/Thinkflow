@@ -107,7 +107,7 @@ try {
   await oldPage.goto(url)
   await leaveDraft(oldPage, original)
   assert.equal((await latest()).version, 2)
-  assert.deepEqual(await api(client, 'GET', 'me'), account)
+  assert.deepEqual(await api(client, 'GET', 'me'), { ...account, instanceId: original.instanceId })
 
   compose(source, 'stop', 'app')
   await setAppPort(target, address)

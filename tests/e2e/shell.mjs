@@ -51,7 +51,7 @@ const server = createServer(async (req, res) => {
       '/api/setup': { required: setup },
       '/api/me': { id: 'shell-test', username: 'shell-test' },
       '/api/pages': [fixture],
-      ['/api/pages/' + fixture.id]: { ...fixture, doc, outline: [] },
+      ['/api/pages/' + fixture.id]: { ...fixture, instanceId: '815533da-fe3b-4f0d-9a74-286b46787f24', doc, outline: [] },
     }[path]
     res.writeHead(payload ? 200 : 404, { 'content-type': 'application/json' })
     return res.end(JSON.stringify(payload || {}))

@@ -114,7 +114,14 @@ func (a *App) registerAuth(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("POST /api/login", public(a.login))
 	mux.HandleFunc("GET /api/me", a.handle(func(w http.ResponseWriter, r *http.Request) error {
-		return respond(w, 200, r.Context().Value(actorKey{}))
+		var instance string
+		if err := a.db.QueryRow(r.Context(), "SELECT "+instanceField).Scan(&instance); err != nil {
+			return err
+		}
+		return respond(w, 200, struct {
+			account
+			InstanceID string `json:"instanceId"`
+		}{r.Context().Value(actorKey{}).(account), instance})
 	}))
 	mux.HandleFunc("POST /api/logout", a.handle(func(w http.ResponseWriter, r *http.Request) error {
 		cookie, _ := r.Cookie(sessionName)
