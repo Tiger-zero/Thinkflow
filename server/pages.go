@@ -21,6 +21,7 @@ func (a *App) registerPages(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/capture", a.handle(a.capture))
 	mux.HandleFunc("GET /api/pages", a.handle(a.listPages))
 	mux.HandleFunc("POST /api/pages", a.handle(a.createPage))
+	mux.HandleFunc("POST /api/pages/from-template", a.handle(a.createFromTemplate))
 	mux.HandleFunc("POST /api/pages/today", a.handle(a.todayPage))
 	mux.HandleFunc("GET /api/daily-settings", a.handle(a.dailySettings))
 	mux.HandleFunc("PUT /api/daily-settings", a.handle(a.dailySettings))
@@ -199,37 +200,50 @@ func (a *App) createPageFromDoc(w http.ResponseWriter, r *http.Request, page pag
 	if err != nil {
 		return err
 	}
+	return a.commitCreation(w, r, pageCreation{pageMeta: page, key: key, fingerprint: fingerprint, doc: doc, day: day})
+}
+
+type pageCreation struct {
+	pageMeta
+	key, fingerprint     string
+	day                  *time.Time
+	doc                  document
+	sourceID, instanceID string // set together for server-side template copies
+}
+
+// Serialize against tree changes and other requests with the same key.
+// Resolve a template only for the first attempt, never for a replay.
+func (a *App) commitCreation(w http.ResponseWriter, r *http.Request, page pageCreation) error {
 	ctx, owner := r.Context(), ownerID(r)
-	var instance string
 	status := http.StatusCreated
-	err = a.write(ctx, func(tx pgx.Tx) error {
+	err := a.write(ctx, func(tx pgx.Tx) error {
 		if err := lockTree(ctx, tx, owner); err != nil {
 			return err
 		}
-		// The optional workspace is a precondition, never a source of authority.
-		// Hold the instance stable through both receipt replay and creation.
-		if expected := r.Header.Values("X-Thinkflow-Workspace"); len(expected) > 0 {
+		expected := r.Header.Values("X-Thinkflow-Workspace")
+		if page.sourceID != "" || len(expected) > 0 {
+			var instance string
 			if err := tx.QueryRow(ctx, "SELECT instance_id FROM backup_settings FOR SHARE").Scan(&instance); err != nil {
 				return err
 			}
-			if len(expected) != 1 || expected[0] != owner+"/"+instance {
+			if (page.sourceID != "" && page.instanceID != instance) ||
+				(len(expected) > 0 && (len(expected) != 1 || expected[0] != owner+"/"+instance)) {
 				return fail(http.StatusConflict, "账号或站点已改变，请在原工作区的目录中核实创建结果")
 			}
 		}
-		if key != "" {
-			id, err := previousAction(ctx, tx, owner, key, fingerprint)
+		if page.key != "" {
+			id, err := previousAction(ctx, tx, owner, page.key, page.fingerprint)
 			if err != nil {
 				return err
 			}
 			if id != "" {
 				page.ID = id
 				status = http.StatusOK
-				return pageError(tx.QueryRow(ctx, "SELECT head_version,"+instanceField+" FROM pages WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL", id, owner).Scan(&page.Version, &instance))
+				return pageError(tx.QueryRow(ctx, "SELECT head_version,"+instanceField+" FROM pages WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL", id, owner).Scan(&page.Version, &page.instanceID))
 			}
 		}
-		// Look up the date under the same owner lock used by deletes and restores.
-		if day != nil {
-			err := tx.QueryRow(ctx, "SELECT "+pageFields+" FROM pages p WHERE owner_id=$1 AND daily_date=$2", owner, day).
+		if page.day != nil {
+			err := tx.QueryRow(ctx, "SELECT "+pageFields+" FROM pages p WHERE owner_id=$1 AND daily_date=$2", owner, page.day).
 				Scan(&page.ID, &page.Title, &page.ParentID, &page.DeletedAt, &page.Position, &page.Version)
 			if err == nil {
 				if page.DeletedAt != nil {
@@ -241,40 +255,64 @@ func (a *App) createPageFromDoc(w http.ResponseWriter, r *http.Request, page pag
 			if !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
-			page.ParentID, doc, err = dailyDefaults(ctx, tx, owner, doc)
+			page.ParentID, page.doc, err = dailyDefaults(ctx, tx, owner, page.doc)
 			if err != nil {
 				return err
 			}
 		}
-		if err := checkParent(ctx, tx, owner, "", page.ParentID); err != nil {
-			return err
-		}
-		pos, err := nextPosition(ctx, tx, owner, page.ParentID)
-		if err != nil {
-			return err
-		}
-		page.Position = pos
-		err = tx.QueryRow(ctx, `INSERT INTO pages(owner_id,parent_id,position,title,daily_date)
-            VALUES($1,$2,$3,$4,$5) RETURNING id,head_version,`+instanceField, owner, page.ParentID, pos, page.Title, day).
-			Scan(&page.ID, &page.Version, &instance)
-		if err != nil {
-			return err
-		}
-		if err := insertVersion(ctx, tx, owner, page.ID, page.Version, doc, versionRequest{}); err != nil {
-			return err
-		}
-		if key != "" {
-			return recordAction(ctx, tx, owner, key, fingerprint, page.ID)
-		}
-		return nil
+		return page.insert(ctx, tx, owner)
 	})
 	if err != nil {
 		return err
 	}
-	if day != nil {
-		return respond(w, status, page)
+	if page.day != nil {
+		return respond(w, status, page.pageMeta)
 	}
-	return respond(w, status, M{"id": page.ID, "instanceId": instance, "version": page.Version})
+	return respond(w, status, M{"id": page.ID, "instanceId": page.instanceID, "version": page.Version})
+}
+
+func (page *pageCreation) insert(ctx context.Context, tx pgx.Tx, owner string) error {
+	var raw json.RawMessage
+	if page.sourceID != "" {
+		// Turning the pilot off only blocks new operations. Committed receipts
+		// have already been resolved by commitCreation.
+		if !templateCopyEnabled() {
+			return fail(409, "服务端模板复制已停用，请先核实创建结果")
+		}
+		source, err := readTemplate(ctx, tx, owner, page.sourceID)
+		if err != nil {
+			return err
+		}
+		raw = source
+	}
+	if err := checkParent(ctx, tx, owner, "", page.ParentID); err != nil {
+		return err
+	}
+	if page.sourceID != "" {
+		doc, err := cloneTemplateDoc(raw, page.sourceID)
+		if err != nil {
+			return err
+		}
+		page.doc = doc
+	}
+	pos, err := nextPosition(ctx, tx, owner, page.ParentID)
+	if err != nil {
+		return err
+	}
+	page.Position = pos
+	err = tx.QueryRow(ctx, `INSERT INTO pages(owner_id,parent_id,position,title,daily_date)
+            VALUES($1,$2,$3,$4,$5) RETURNING id,head_version,`+instanceField, owner, page.ParentID, pos, page.Title, page.day).
+		Scan(&page.ID, &page.Version, &page.instanceID)
+	if err != nil {
+		return err
+	}
+	if err := insertVersion(ctx, tx, owner, page.ID, page.Version, page.doc, versionRequest{}); err != nil {
+		return err
+	}
+	if page.key != "" {
+		return recordAction(ctx, tx, owner, page.key, page.fingerprint, page.ID)
+	}
+	return nil
 }
 
 func reorderPage(ctx context.Context, tx pgx.Tx, owner, id string, parent *string, target int64) (int64, error) {

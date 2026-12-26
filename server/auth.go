@@ -118,10 +118,15 @@ func (a *App) registerAuth(mux *http.ServeMux) {
 		if err := a.db.QueryRow(r.Context(), "SELECT "+instanceField).Scan(&instance); err != nil {
 			return err
 		}
+		var capabilities map[string]bool
+		if templateCopyEnabled() {
+			capabilities = map[string]bool{"templateCopyV1": true}
+		}
 		return respond(w, 200, struct {
 			account
-			InstanceID string `json:"instanceId"`
-		}{r.Context().Value(actorKey{}).(account), instance})
+			InstanceID   string          `json:"instanceId"`
+			Capabilities map[string]bool `json:"capabilities,omitempty"`
+		}{r.Context().Value(actorKey{}).(account), instance, capabilities})
 	}))
 	mux.HandleFunc("POST /api/logout", a.handle(func(w http.ResponseWriter, r *http.Request) error {
 		cookie, _ := r.Cookie(sessionName)

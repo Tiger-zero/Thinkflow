@@ -8,7 +8,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -62,8 +61,7 @@ func (a *App) dailySettings(w http.ResponseWriter, r *http.Request) error {
 	return respond(w, 200, prefs)
 }
 
-// Called only when the date is still vacant, under lockTree. Never copy a
-// previous day's IDs, and remap internal anchors including absolute self-links.
+// Called only when the date is still vacant, under lockTree.
 func dailyDefaults(ctx context.Context, tx pgx.Tx, owner string, fallback document) (*string, document, error) {
 	var prefs dailyPreferences
 	var raw json.RawMessage
@@ -74,44 +72,7 @@ func dailyDefaults(ctx context.Context, tx pgx.Tx, owner string, fallback docume
 	if err != nil || prefs.TemplateID == nil {
 		return prefs.ParentID, fallback, err
 	}
-	var root editorNode
-	if err := json.Unmarshal(raw, &root); err != nil {
-		return nil, document{}, err
-	}
-	ids := map[string]string{}
-	var visit func(*editorNode)
-	visit = func(n *editorNode) {
-		if id, ok := n.Attrs["id"].(string); ok {
-			fresh := uuid.NewString()
-			ids[strings.ToLower(id)] = fresh
-			n.Attrs["id"] = fresh
-		}
-		for i := range n.Content {
-			visit(&n.Content[i])
-		}
-	}
-	visit(&root)
-	var relink func(*editorNode)
-	relink = func(n *editorNode) {
-		for _, mark := range n.Marks {
-			href, _ := mark.Attrs["href"].(string)
-			page, block, found := strings.Cut(href, "#b-")
-			if mark.Type == "link" && found && (page == "" || strings.EqualFold(page, "/p/"+*prefs.TemplateID)) {
-				if target, ok := ids[strings.ToLower(block)]; ok {
-					mark.Attrs["href"] = "#b-" + target
-				}
-			}
-		}
-		for i := range n.Content {
-			relink(&n.Content[i])
-		}
-	}
-	relink(&root)
-	copy, err := json.Marshal(root)
-	if err != nil {
-		return nil, document{}, err
-	}
-	doc, err := inspectDocument(copy, false)
+	doc, err := cloneTemplateDoc(raw, *prefs.TemplateID)
 	return prefs.ParentID, doc, err
 }
 
