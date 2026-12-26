@@ -672,3 +672,24 @@ for (const status of [400, 413]) {
     await server(['甲改新增', '乙'], 3)
   })
 }
+
+test('补丁断网后原样重试，遇到 409 保留两版且不转发全文', async t => {
+  const { page, path, api, button, append, server, editor } = await fixture(t, '甲', '乙')
+  const attempts = []
+  await page.route('**/api/' + path + '/content', route => {
+    attempts.push(route.request().postDataJSON())
+    return attempts.length === 1 ? route.abort('failed') : route.continue()
+  })
+  await append('本机')
+  await button('重试保存').waitFor()
+  assert.ok(attempts[0].patch)
+  await api(path + '/content', 'PUT', {
+    baseVersion: 1, baseInstanceId: (await api(path)).instanceId, key: randomUUID(), doc: doc('另一窗口', '乙'),
+  })
+  await button('重试保存').click()
+  await button('查看两个版本').waitFor()
+  assert.equal(attempts.length, 2)
+  assert.deepEqual(attempts[1], attempts[0])
+  assert.equal(await editor.locator('p').first().textContent(), '甲本机')
+  await server(['另一窗口', '乙'], 2)
+})
