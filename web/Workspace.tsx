@@ -19,8 +19,8 @@ import BackupNotice from './BackupNotice'
 import { Tool } from './Controls'
 import CommandHelp from './CommandHelp'
 import { commentSelection } from './commentAnchor'
-import { dailyDoc, DailySettings, prepareTemplate, TemplatePicker, templateDoc } from './Templates'
-import { submitTemplate, type TemplateAttempt } from './templateRequest'
+import { dailyDoc, DailySettings, TemplatePicker, templateDoc } from './Templates'
+import { canDismissTemplate, submitTemplate, type TemplateAttempt, type TemplateSelection } from './templateRequest'
 import Dialog, { type Modal } from './Dialog'
 import { feature } from './feature'
 import { useQuietTools, useReadingDrawer } from './reading'
@@ -252,8 +252,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
   }
   const dismiss = () => {
     if (busy && (modal?.type === 'new' || modal?.type === 'logout' || modal?.type === 'delete')) return
-    if (modal?.attempt && !modal.attempt.createdId &&
-        !window.confirm('创建结果尚未确认。关闭后无法重试原请求，请先在目录中核实是否已创建，再修改参数。确定关闭？')) return
+    if (!canDismissTemplate(modal?.attempt)) return
     close()
   }
   const manage = useCallback((type: Modal['type'], page?: Page, parentId?: string) => {
@@ -633,6 +632,13 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     await pagesList()
     return page.id
   }
+  async function copyTemplate(selection: TemplateSelection, parentId?: string) {
+    const id = await submitTemplate(user, parentId ?? null, selection)
+    const all = await pagesList()
+    if (!all.some(page => page.id === id && !page.deletedAt))
+      throw new Error('页面已创建，目录尚未更新。请重试打开页面。')
+    return id
+  }
   function openToday() {
     setMenu('')
     setMobileNav(false)
@@ -661,16 +667,12 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
       if (modal?.type === 'new') {
         if (!modal.attempt && !title) throw new Error('请输入页面名称')
         if (!modal.attempt && form.get('template') !== 'page') {
-          await create(title, await templateDoc(form), modal.parentId)
+          await create(title, templateDoc(form), modal.parentId)
           return
         }
-        const attempt = modal.attempt ?? await prepareTemplate(form, user.id, title, modal.parentId)
-        if (!modal.attempt) setModal({ ...modal, attempt })
-        const createdId = await submitTemplate(attempt, user, !!modal.attempt)
-        setModal({ ...modal, attempt: { ...attempt, createdId } })
-        const all = await pagesList()
-        if (!all.some(page => page.id === createdId && !page.deletedAt))
-          throw new Error('页面已创建，目录尚未更新。请重试打开页面。')
+        const createdId = await copyTemplate({
+          title, form, attempt: modal.attempt, remember: attempt => setModal({ ...modal, attempt }),
+        }, modal.parentId)
         if (await open(createdId)) close()
         return
       }
@@ -1085,7 +1087,9 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
               title={current.title}
               pages={livePages}
               onHelp={showHelp}
-              createChild={(name,doc,key)=>createPage(name,doc,active.page.id,key)}
+              createChild={child => 'form' in child
+                ? copyTemplate(child, active.page.id)
+                : createPage(child.title, child.doc, active.page.id, child.key)}
               openTool={tool=>tool==='mindmap' || tool==='present' ? showDocument(tool) : manage(tool)}
               subpages={subpages}
               onOpenPage={open}

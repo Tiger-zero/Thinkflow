@@ -1,6 +1,5 @@
 import { lazy, useEffect, useState } from 'react'
-import { api, copyDoc, uuid, type Doc, type Page, type Snapshot } from './data'
-import type { TemplateAttempt } from './templateRequest'
+import { api, type Doc, type Page, type Snapshot } from './data'
 
 // The create-page endpoint assigns fresh block IDs to built-in templates.
 function heading(text: string) {
@@ -66,23 +65,9 @@ export function TemplatePicker({ pages, ancestors, disabled }: {
   </>
 }
 
-async function copySource(form: FormData) {
-  const sourceId = String(form.get('sourcePage') || '')
-  if (!sourceId) throw new Error('请选择来源页面')
-  const source = await api<Snapshot>('pages/' + encodeURIComponent(sourceId))
-  if (source.id !== sourceId) throw new Error('无法核实来源页面')
-  if (source.deletedAt) throw new Error('来源页面已移入回收站')
-  return { sourceId, instanceId: source.instanceId, doc: copyDoc(source.doc, sourceId) }
-}
-
-export async function prepareTemplate(form: FormData, ownerId: string, title: string, parentId?: string): Promise<TemplateAttempt> {
-  return { key: uuid(), ownerId, title, parentId: parentId || null, ...await copySource(form) }
-}
-
-export async function templateDoc(form: FormData): Promise<Doc | undefined> {
+export function templateDoc(form: FormData): Doc | undefined {
   const choice = form.get('template')
   if (!choice) return
-  if (choice === 'page') return (await copySource(form)).doc
   const template = templates.find(t => t.id === choice)
   if (!template) throw new Error('请选择可用的页面模板')
   return { type: 'doc', content: template.blocks() }

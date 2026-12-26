@@ -26,6 +26,12 @@ type PagePolicy = {
 let pagePolicy: PagePolicy | undefined
 export function setPagePolicy(policy: PagePolicy) { pagePolicy = policy }
 
+export type OnlineUser = User & { capabilities?: { templateCopyV1?: boolean } }
+export type TemplateCopyRequest = {
+  sourceId: string; title: string; parentId: string | null; instanceId: string; key: string
+}
+export type CreateReceipt = { id: string; instanceId: string; version: number }
+
 export const emptyDoc = (): Doc => ({ type: 'doc', content: [{ type: 'paragraph' }] })
 export class HttpError extends Error {
   constructor(

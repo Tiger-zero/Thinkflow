@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { api, HttpError, read, store, type User } from './data'
+import { api, HttpError, read, store, type OnlineUser, type User } from './data'
 import { beginPageSession, endPageSession, offlineIdentityMatches } from './pageCache'
 import { Brand, Tool } from './Controls'
 import { feature } from './feature'
@@ -117,7 +117,9 @@ export default function App({ prepareOffline }: { prepareOffline: () => void }) 
       setUser(user)
     }
     try {
-      const u = await api<User>('me')
+      const { id, username, instanceId } = await api<OnlineUser>('me')
+      // Persist identity only. Template capabilities are checked online per operation.
+      const u: User = { id, username, instanceId }
       setSetup(false)
       connect(u)
       prepareOffline()

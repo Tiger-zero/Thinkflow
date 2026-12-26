@@ -4,10 +4,11 @@ import type { Node } from '@tiptap/pm/model'
 import { TextSelection } from '@tiptap/pm/state'
 import { uuid, type Doc, type Page } from '../data'
 import Dialog from '../Dialog'
+import { canDismissTemplate, type TemplateAttempt, type TemplateSelection } from '../templateRequest'
 import { TemplatePicker, templateDoc } from '../Templates'
 import { commitBlock } from './blockActions'
 
-export type CreateChild = (title: string, doc?: Doc, key?: string) => Promise<string>
+export type CreateChild = (child: TemplateSelection | { title: string; doc?: Doc; key: string }) => Promise<string>
 export type PageAction = {doc: Node, from:number, to:number} & (
   {kind:'reference', query:string} | {kind:'child', afterBlock?:boolean}
 )
@@ -38,6 +39,7 @@ export function PageActions({editor, request, pages, parent, create, close, plac
   const [saving,setSaving]=useState(false)
   const [error,setError]=useState('')
   const last=useRef<{signature:string,key:string,doc?:Doc} | undefined>(undefined)
+  const [attempt, setAttempt] = useState<TemplateAttempt>()
   const submitting=useRef(false)
   const hit=useRef<HTMLButtonElement>(null)
   const available=[...pages.values()].filter(p=>!p.deletedAt)
@@ -104,12 +106,15 @@ export function PageActions({editor, request, pages, parent, create, close, plac
     setSaving(true)
     setError('')
     try {
-      // Keep the source snapshot AND key identical if the creation response
-      // was lost, even when the template page has since been edited.
-      const signature=JSON.stringify([title,form.get('template'),form.get('sourcePage')])
+      if (attempt || form.get('template') === 'page') {
+        const id = await create({ title, form, attempt, remember: setAttempt })
+        insert(id, title)
+        return
+      }
+      const signature=JSON.stringify([title,form.get('template')])
       if (last.current?.signature!==signature)
-        last.current={signature,key:uuid(),doc:await templateDoc(form)}
-      const id=await create(title,last.current.doc,last.current.key)
+        last.current={signature,key:uuid(),doc:templateDoc(form)}
+      const id=await create({title,doc:last.current.doc,key:last.current.key})
       insert(id,title)
     } catch (e) {
       setError(e instanceof Error ? e.message : '暂时无法创建子页，请重试。')
@@ -118,19 +123,21 @@ export function PageActions({editor, request, pages, parent, create, close, plac
       setSaving(false)
     }
   }
-  return <Dialog title="新建子页并插入链接" close={()=>{ if (!submitting.current) close() }}>
+  const dismiss = () => { if (!submitting.current && canDismissTemplate(attempt)) close() }
+  const locked = saving || !!attempt
+  return <Dialog title="新建子页并插入链接" close={dismiss}>
     <form onSubmit={e=>{e.preventDefault();void submit(new FormData(e.currentTarget))}}>
       <label>子页面名称
-        <input autoFocus required maxLength={300} value={text} onChange={e=>setText(e.target.value)} disabled={saving}/>
+        <input autoFocus required maxLength={300} value={text} onChange={e=>setText(e.target.value)} disabled={locked}/>
       </label>
-      {existing.map(p=><button key={p.id} type="button" disabled={saving} onClick={()=>insert(p.id,p.title)}>
+      {existing.map(p=><button key={p.id} type="button" disabled={locked} onClick={()=>insert(p.id,p.title)}>
         使用已有同名子页「{p.title}」
       </button>)}
-      <TemplatePicker pages={available} ancestors={p=>ancestors(p,pages)}/>
+      <TemplatePicker disabled={locked} pages={available} ancestors={p=>ancestors(p,pages)}/>
       <p className="ws-template-note">创建后继续编辑当前页面。撤销链接不会删除子页。</p>
       {error && <p role="alert">{error}</p>}
       <footer>
-        <button type="button" disabled={saving} onClick={close}>取消</button>
+        <button type="button" disabled={saving} onClick={dismiss}>取消</button>
         <button className="ws-primary" disabled={saving || !text.trim()}>{saving?'正在创建…':'创建并插入'}</button>
       </footer>
     </form>
