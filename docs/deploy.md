@@ -53,6 +53,19 @@ docker compose ps -a
 
 确认 `postgres`、`collaboration` 和 `app` 三个容器都显示 `healthy` 后，按[首个管理员](#首个管理员)的说明在网页建号。
 
+### 试用服务端模板复制
+
+默认关闭。请先确认本地已有包含此功能的应用镜像，并将私有 Compose 文件中的 `app.image` 固定到该版本。等各端保存完成后，在 `app.environment` 将 `THINKFLOW_TEMPLATE_COPY_V1` 设为 `"1"`。执行以下命令只重建应用容器。
+
+```sh
+docker compose config --quiet
+docker compose up -d --wait --no-deps --pull never --force-recreate app
+```
+
+登录后，`GET /api/me` 返回 `capabilities.templateCopyV1` 为 `true` 时，选择“使用已有页面”会由服务端复制已保存的正文。打开副本仍需读取新页。旧客户端和内置模板继续使用原接口。
+
+回退时保留同一应用版本，把开关改回 `"0"` 并重新执行以上命令。新操作恢复由浏览器复制。若创建时连接中断，请保留原对话框并在服务恢复后重试。服务仍会按原请求键核对已提交的结果。若已关闭对话框、刷新网页或无法确认结果，请先在目录中查找副本，再决定是否重新创建。
+
 ### 离线制作与导入
 
 在可联网的 x86-64 Linux 主机上进入源码根目录，使用与 NAS 匹配的镜像架构。需要自行制作包时执行以下命令。

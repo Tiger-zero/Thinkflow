@@ -18,6 +18,7 @@ services:
       DB_PASSWORD: ""  # 必填，与下方 postgres 的 DB_PASSWORD 相同
       COLLAB_URL: "http://collaboration:1234"
       COLLAB_SECRET: ""  # 必填，至少 32 字节，勿复用数据库密码
+      THINKFLOW_TEMPLATE_COPY_V1: "0"  # 设为 "1" 试用服务端模板复制，详见 docs/deploy.md
       # NAS 账号可选，仅未设置的项默认取 1000。绝对路径示例见 docs/deploy.md 的「NAS 绝对路径示例」。
       PUID: "${PUID-1000}"
       PGID: "${PGID-1000}"
