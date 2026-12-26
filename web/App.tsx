@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { api, HttpError, read, store, type User } from './data'
-import { beginPageSession, endPageSession } from './pageCache'
+import { beginPageSession, endPageSession, offlineIdentityMatches } from './pageCache'
 import { Brand, Tool } from './Controls'
 import { feature } from './feature'
 import writing from './writing.svg?inline'
@@ -121,7 +121,7 @@ export default function App({ prepareOffline }: { prepareOffline: () => void }) 
       setSetup(false)
       connect(u)
       prepareOffline()
-      await store([['identity', u]]).catch(() => {})
+      if (u.instanceId) await store([['identity', u]]).catch(() => {})
     } catch (e) {
       if (e instanceof HttpError && e.status === 401) {
         await endPageSession()
@@ -135,7 +135,7 @@ export default function App({ prepareOffline }: { prepareOffline: () => void }) 
         return
       }
       const cached = e instanceof TypeError && (await read<User>('identity').catch(() => undefined))
-      if (cached) connect(cached, true)
+      if (cached && offlineIdentityMatches(cached)) connect(cached, true)
       else setFailure('无法连接工作区，请检查网络后重试。')
     }
   }, [prepareOffline])

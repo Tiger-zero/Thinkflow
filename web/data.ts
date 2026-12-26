@@ -194,7 +194,7 @@ export async function store(entries: [IDBValidKey, any][]) {
 const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
 const tabKey = 'thinkflow-tab'
 export const tab = nav?.type === 'reload' ? sessionStorage.getItem(tabKey) || uuid() : uuid()
-sessionStorage.setItem(tabKey, tab)
+try { sessionStorage.setItem(tabKey, tab) } catch { /* Keep the generated tab ID in memory. */ }
 
 // A live writer owns its draft until the document closes. The browser also releases
 // this lock on a process exit, when sessionStorage may no longer identify the tab.
@@ -366,7 +366,8 @@ export class Writer {
     this.key = this.draftPrefix + session
   }
   rememberSession() {
-    sessionStorage.setItem(this.draftPrefix, this.session)
+    try { sessionStorage.setItem(this.draftPrefix, this.session) }
+    catch { /* IndexedDB and the draft lock still protect this session. */ }
   }
   async others() {
     return (await list<Draft>(this.draftPrefix)).filter((x) => x.session !== this.session).sort((a, b) => b.at - a.at)

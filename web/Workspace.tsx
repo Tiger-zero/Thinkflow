@@ -251,7 +251,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     setModal(undefined)
   }
   const dismiss = () => {
-    if (modal?.type === 'new' && busy) return
+    if (busy && (modal?.type === 'new' || modal?.type === 'logout' || modal?.type === 'delete')) return
     if (modal?.attempt && !modal.attempt.createdId &&
         !window.confirm('创建结果尚未确认。关闭后无法重试原请求，请先在目录中核实是否已创建，再修改参数。确定关闭？')) return
     close()
@@ -490,7 +490,9 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
       setJump(block ? { id: block, seq: performance.now() } : undefined)
       setRecent((prev) => {
         const next = [id, ...prev.filter((x) => x !== id)].slice(0, 6)
-        localStorage.setItem('thinkflow/' + user.id + '/recent', JSON.stringify(next))
+        // A best-effort preference must never unmount the only copy of a draft.
+        try { localStorage.setItem('thinkflow/' + user.id + '/recent', JSON.stringify(next)) }
+        catch { /* Keep this window's recent list. */ }
         return next
       })
       // A failed attempt to switch (e.g. a locked draft) leaves the current
@@ -505,7 +507,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
         if (!current()) return
         setDraftList({ ...list, items })
         if (fromCache && !list.owner.dirty && (items.length > 1 || items.some(d => !d.lockProtected))) {
-          manage('recover')
+          setModal(previous => previous ?? { type: 'recover' })
         }
       }, () => {
         if (current()) setDraftList({ ...list, failed: true })
@@ -516,18 +518,20 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     } finally {
       if (counter === request.current) setLoading(false)
     }
-  }, [user, manage, releaseInactive])
+  }, [user, releaseInactive])
   // Stop automatic retries under the new cookies. Take the recovery copy
   // before unmounting the editor: a room may no longer expose its doc later.
-  useLayoutEffect(() => {
-    if (!expired) return
+  function finishSession(expired: boolean) {
     request.current++
-    const copies = [...writers.current.values()].filter(w => w.dirty || w.room?.dirty)
+    // An upload may have completed while the logout request was in flight.
+    const copies = [...writers.current.values()].filter(w =>
+      w.room?.dirty || (expired ? w.dirty : w.hasUnprotectedEdits))
       .map(w => ({title:w.page.title, doc:w.room?.currentDoc() ?? w.doc}))
     writers.current.forEach(w => w.stop())
     if (copies.length) setUnsynced(copies)
     else signout()
-  }, [expired])
+  }
+  useLayoutEffect(() => { if (expired) finishSession(true) }, [expired])
   useEffect(() => onDenied(id => {
     const w = writers.current.get(id)
     if (!w || w.dirty || w.saving || w.pending || w.conflict || w.room?.dirty || allowed(pageScope(user.id, id), w.page)) return
@@ -1195,7 +1199,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
                 </p>
               )}
               <footer>
-                <button type="button" onClick={dismiss}>
+                <button type="button" disabled={busy && (modal.type === 'delete' || modal.type === 'new')} onClick={dismiss}>
                   取消
                 </button>
                 <button className={modal.type === 'delete' ? 'ws-primary ws-destructive' : 'ws-primary'} disabled={busy || blocking.length > 0}>
@@ -1344,7 +1348,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
             <>
               {!blocking.length && <p>{active?.room?.dirty ? '本页有未同步的实时修改，请等待同步完成后再退出。' : '尚未同步的本机草稿会保留在此浏览器，再次登录同一账号后可以找回。'}</p>}
               <footer>
-                <button onClick={close}>取消</button>
+                <button disabled={busy} onClick={dismiss}>取消</button>
                 <button
                   className="ws-primary"
                   disabled={busy || !!active?.room?.dirty || blocking.length > 0}
@@ -1353,7 +1357,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
                       if (atRisk().length) throw new Error('请先处理未保存的修改。')
                       await api('logout', 'POST')
                       await endPageSession()
-                      signout()
+                      finishSession(false)
                     })
                   }
                 >

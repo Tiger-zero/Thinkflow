@@ -589,7 +589,12 @@ test('后台页退出与删除上级目录前列出未保存内容，取消后�
   assert.equal(await dialog.getByRole('button', {name:'移到回收站'}).isEnabled(), false)
   await dialog.getByText('取消', {exact:true}).click()
   assert.deepEqual(destructive, [])
-  await navigate(page, id, '原文最后一笔')
+  // Even the recent-page preference may fail once the quota is exhausted.
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => { throw new DOMException('配额已满', 'QuotaExceededError') }
+  })
+  await button('返回处理').click()
+  await f.editor.getByText('原文最后一笔').waitFor()
   assert.equal(await downloadText(page), '原文最后一笔')
 })
 
@@ -692,4 +697,49 @@ test('补丁断网后原样重试，遇到 409 保留两版且不转发全文', 
   assert.deepEqual(attempts[1], attempts[0])
   assert.equal(await editor.locator('p').first().textContent(), '甲本机')
   await server(['另一窗口', '乙'], 2)
+})
+
+test('退出请求已发出时保持弹窗，禁止关闭后继续输入', async t => {
+  const { page, button } = await fixture(t, '退出前')
+  const dialog = page.getByRole('dialog')
+  const pending = Promise.withResolvers()
+  await page.route('**/api/logout', route => pending.resolve(route), { times: 1 })
+  await button('更多操作').click()
+  await button('工作区设置').click()
+  await button('退出登录').click()
+  await dialog.getByRole('button', {name:'退出登录', exact:true}).click()
+  const route = await pending.promise
+  const response = await route.fetch()
+  storageState = undefined
+  try {
+    assert.equal(response.status(), 204)
+    await page.keyboard.press('Escape')
+    assert(await dialog.isVisible())
+    assert(await dialog.getByRole('button', {name:'取消', exact:true}).isDisabled())
+  } finally { await route.fulfill({response}) }
+  await page.getByRole('heading', {name:'登录文档工作区'}).waitFor()
+})
+
+test('退出后即使旧身份删除失败，离线刷新也不能打开原账号的目录', async t => {
+  const { page, button } = await fixture(t, '旧账号的页面')
+  await page.evaluate(() => {
+    const remove = IDBObjectStore.prototype.delete
+    IDBObjectStore.prototype.delete = function(key) {
+      if (key === 'identity') throw new DOMException('写入失败', 'AbortError')
+      return remove.call(this, key)
+    }
+  })
+  await button('更多操作').click()
+  await button('工作区设置').click()
+  await button('退出登录').click()
+  await page.getByRole('dialog').getByRole('button', {name:'退出登录', exact:true}).click()
+  storageState = undefined
+  await page.getByRole('heading', {name:'登录文档工作区'}).waitFor()
+  // Fail only API requests so the production shell still loads with SW blocked.
+  await page.route('**/api/**', route => route.abort('internetdisconnected'))
+  await page.reload()
+  const offline = page.getByRole('heading', {name:'暂时无法打开工作区'})
+  await offline.or(page.locator('.ws-sidebar')).first().waitFor()
+  assert.equal(await page.locator('.ws-sidebar').count(), 0)
+  assert(await offline.isVisible())
 })
