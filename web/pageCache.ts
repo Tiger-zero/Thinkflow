@@ -3,7 +3,9 @@ import { api, cachedPages, HttpError, read, setPagePolicy, store, uuid, type Pag
 export type PageScope = { userId: string, instanceId: string, pageId: string }
 const snapshotKey = (s: PageScope) => s.userId + '/page/' + s.pageId
 const prefix = 'thinkflow/page-denial/'
-const denialKey = (s: PageScope) => prefix + s.userId + '/' + s.instanceId + '/' + s.pageId
+// Match the snapshot key. A legacy tab may receive its first denial before
+// it knows the instance. A successful read must still prove the instance.
+const denialKey = (s: PageScope) => prefix + s.userId + '/' + s.pageId
 const actorKey = 'thinkflow/workspace'
 const actor = (user: User) => user.id + '/' + (user.instanceId || '')
 // If a denial cannot be persisted, hold its generation in memory. A later
@@ -39,7 +41,7 @@ function current(s: PageScope) {
 }
 
 function notify(key: string, failed: boolean) {
-  if (!session || !key.startsWith(prefix + actor(session.user) + '/')) return
+  if (!session || !key.startsWith(prefix + session.user.id + '/')) return
   // A sibling may persist a newer denial after this tab ran out of quota.
   // Its storage event must invalidate our in-memory generation as well.
   if (failed || disabled.has(key)) disabled.set(key, uuid())
@@ -140,8 +142,8 @@ export function beginPageSession(user: User, expire: () => void, warn: () => voi
           active.user = {...user, instanceId: page.instanceId}
           localStorage.setItem(actorKey, actor(active.user))
           await store([['identity', active.user]]).catch(() => {})
-          scope.instanceId = page.instanceId
         }
+        scope.instanceId = page.instanceId
         if (started) page.cacheGeneration = started
         else delete page.cacheGeneration
         if (!allowed(scope, page)) throw stale()
