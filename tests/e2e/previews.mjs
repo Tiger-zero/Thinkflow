@@ -205,8 +205,8 @@ test('单块缺失和主动取消预览不隔离整页', async t => {
   await card.getByText('来源段落的内容').waitFor()
 })
 
-test('无法持久化拒绝标记时提示并在当前会话停用该页离线副本', async t => {
-  const {page, context, editor, link, card, target, source} = await fixture(t)
+test('无法持久化拒绝标记时提示并停用离线副本，仍能在线查看新版本', async t => {
+  const {page, context, editor, link, card, target, source, api} = await fixture(t)
   await page.goto('/p/' + target)
   await editor.getByText('来源段落的内容').waitFor()
   await page.goto(source)
@@ -224,6 +224,58 @@ test('无法持久化拒绝标记时提示并在当前会话停用该页离线�
   await link.hover()
   await card.getByText(/没有此页面的副本|无权查看/).waitFor()
   assert.doesNotMatch(await card.innerText(), /来源段落的内容/)
+  await dismissPreview(page,card)
+  await context.setOffline(false)
+  const fresh = await api('pages/' + target)
+  fresh.doc.content[1].content[0].text = '在线授权的新内容'
+  fresh.version++
+  await page.route('**/api/pages/' + target, route => route.fulfill({json:fresh}), {times:1})
+  await link.hover()
+  await card.getByText(/在线授权的新内容|页面不存在或无权查看/).waitFor()
+  assert.match(await card.innerText(), /在线授权的新内容/)
+  await dismissPreview(page,card)
+  await context.setOffline(true)
+  await link.hover()
+  await card.getByText(/没有此页面的副本|无权查看/).waitFor()
+  assert.doesNotMatch(await card.innerText(), /来源段落的内容|在线授权的新内容/)
+})
+
+test('旧版会话接口不返回实例时，新窗口等待整页验证不会使已验证窗口退出', async t => {
+  const {page, context, link, target, source, api} = await fixture(t)
+  const {id, username} = await api('me')
+  await context.route('**/api/me', route => route.fulfill({json:{id,username}}))
+  await page.reload()
+  await link.waitFor()
+  const other = await context.newPage()
+  const pending = Promise.withResolvers()
+  const path = '**/api/pages/' + target
+  await other.route(path, route => pending.resolve(route), {times:1})
+  await Promise.all([other.goto('/p/' + target), other.waitForRequest(path)])
+  try {
+    await page.bringToFront()
+    await page.keyboard.press('Control+k')
+    const search = page.getByRole('searchbox',{name:'搜索页名或正文'})
+    await search.or(page.getByRole('heading',{name:'登录文档工作区'})).waitFor()
+    assert(await search.isVisible())
+    assert.equal(new URL(page.url()).pathname,source)
+  } finally {
+    await (await pending.promise).continue()
+  }
+  await other.locator('.tiptap').getByText('来源段落的内容').waitFor()
+})
+
+test('同一会话内整页请求返回新实例时，旧登录失效且离线重载不能复用旧身份', async t => {
+  const {page, link, card, target, api} = await fixture(t)
+  const fresh = {...await api('pages/' + target), instanceId:randomUUID()}
+  await page.route('**/api/pages/' + target, route => route.fulfill({json:fresh}), {times:1})
+  await link.hover()
+  const login = page.getByRole('heading',{name:'登录文档工作区'})
+  await login.or(card.getByText(/页面不存在或无权查看|来源段落的内容/)).first().waitFor()
+  assert(await login.isVisible())
+  await page.route('**/api/me', route => route.abort('internetdisconnected'))
+  await page.reload()
+  await page.getByRole('heading',{name:'暂时无法打开工作区'}).waitFor()
+  assert.equal(await page.locator('.tiptap').count(),0)
 })
 
 test('整页 401 使会话失效，重新登录同一实例后仍可使用未拒绝的离线副本', async t => {
