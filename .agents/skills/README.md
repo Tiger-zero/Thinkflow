@@ -1,6 +1,6 @@
 # Thinkflow 项目技能
 
-从 Thinkflow 仓库根目录或其子目录启动 Codex，即可按任务选用下列技能。每个目录包含独立副本，无需链接到个人技能目录。更新时请同时核对上游版本、许可、脚本权限和配套数据。
+仓库保留 2 项项目自有技能和 3 项第三方技能。更新第三方技能时，请核对上游版本、许可、脚本权限和配套数据。
 
 ## 项目自有技能
 
@@ -14,48 +14,27 @@
 | 技能 | 上游版本 | 许可 |
 | --- | --- | --- |
 | [docker-build-strategies](docker-build-strategies/SKILL.md) | [docker/skills @ 80c327c9d](https://github.com/docker/skills/tree/80c327c9d2303393b0604aa04a61bfe84bb0e739/skills/docker-build-strategies) | [Apache-2.0](docker-build-strategies/LICENSE) |
-| [docker-compose-patterns](docker-compose-patterns/SKILL.md) | [docker/skills @ 80c327c9d](https://github.com/docker/skills/tree/80c327c9d2303393b0604aa04a61bfe84bb0e739/skills/docker-compose-patterns) | [Apache-2.0](docker-compose-patterns/LICENSE) |
-| [frontend-design](frontend-design/SKILL.md) | [anthropics/skills @ 719bc4d77](https://github.com/anthropics/skills/tree/719bc4d770751e89b8937629f83a2f87bcdef070/skills/frontend-design) | [Apache-2.0](frontend-design/LICENSE.txt) |
 | [github-actions-efficiency](github-actions-efficiency/SKILL.md) | [github/awesome-copilot @ 72b50b3a8](https://github.com/github/awesome-copilot/tree/72b50b3a8e3730d0d4f715cb8202740894414f74/skills/github-actions-efficiency) | [MIT](github-actions-efficiency/LICENSE) |
 | [golang-testing](golang-testing/SKILL.md) | [samber/cc-skills-golang @ 545e9d9aa](https://github.com/samber/cc-skills-golang/tree/545e9d9aaf00df6a5ac8ff6c7bb3f977a6621bbf/skills/golang-testing) | [MIT](golang-testing/LICENSE) |
-| [impeccable](impeccable/SKILL.md) | [pbakaus/impeccable @ 6e7765487](https://github.com/pbakaus/impeccable/tree/6e7765487e0753ba4ac7fd9cd8af6b6086e7d78a/.agents/skills/impeccable) | [Apache-2.0](impeccable/LICENSE) |
-| [playwright-cli](playwright-cli/SKILL.md) | [microsoft/playwright-cli @ e21cc1fba](https://github.com/microsoft/playwright-cli/tree/e21cc1fbaaff0f57dedc4e1a07f174978f729403/skills/playwright-cli) | [Apache-2.0](playwright-cli/LICENSE) |
-| [supabase-postgres-best-practices](supabase-postgres-best-practices/SKILL.md) | [supabase/agent-skills @ c9be0e931](https://github.com/supabase/agent-skills/tree/c9be0e931b7930f7d02126d04774d904c381e7d7/skills/supabase-postgres-best-practices) | [MIT](supabase-postgres-best-practices/LICENSE) |
-| [tiptap](tiptap/SKILL.md) | [ueberdosis/tiptap @ f0b50fe11](https://github.com/ueberdosis/tiptap/tree/f0b50fe113903669a9d2a633ae38f59260f2c4fe/.agents/skills/tiptap) | [MIT](tiptap/LICENSE.md) |
-| [ui-ux-pro-max](ui-ux-pro-max/SKILL.md) | [nextlevelbuilder/ui-ux-pro-max-skill @ 6ee57c6a2](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/tree/6ee57c6a2942d0ab868b022229f5a20c306e9f9a/.claude/skills/ui-ux-pro-max) | [MIT](ui-ux-pro-max/LICENSE) |
-| [vercel-react-best-practices](vercel-react-best-practices/SKILL.md) | [vercel-labs/agent-skills @ 18e8440f8](https://github.com/vercel-labs/agent-skills/tree/18e8440f8e9eebe072fe1617bf19af957e942a97/skills/react-best-practices) | [MIT](https://github.com/vercel-labs/agent-skills/blob/18e8440f8e9eebe072fe1617bf19af957e942a97/README.md#license) |
-| [web-design-guidelines](web-design-guidelines/SKILL.md) | [vercel-labs/agent-skills @ 18e8440f8](https://github.com/vercel-labs/agent-skills/tree/18e8440f8e9eebe072fe1617bf19af957e942a97/skills/web-design-guidelines) | [MIT](https://github.com/vercel-labs/agent-skills/blob/18e8440f8e9eebe072fe1617bf19af957e942a97/README.md#license) |
+
+仓库的 `golang-testing` 来自 Samber，包含并发测试、HTTP 测试、夹具和评测用例。工具箱的同名技能来自 ECC。项目测试优先读上表中的仓库版，需要 ECC 的测试驱动开发示例时可指定 `thinkflow-dev-kit:golang-testing`。
+
+## 按需使用工具箱
+
+下列通用技能由已启用的 Thinkflow 开发工具箱提供，调用时可使用完整名称，例如 `thinkflow-dev-kit:tiptap`。
+
+| 场景 | 工具箱技能 |
+| --- | --- |
+| 编辑器和 React | `tiptap`、`vercel-react-best-practices` |
+| 界面设计与审查 | `frontend-design`、`impeccable`、`ui-ux-pro-max`、`web-design-guidelines` |
+| 浏览器复现 | `playwright-cli` |
+| 数据库与部署 | `supabase-postgres-best-practices`、`docker-compose-patterns` |
+
+未启用工具箱时，可直接按[开发与验收](../../docs/development.md)运行仓库测试。编辑器协作遵循[自托管方案](../../docs/realtime.md)，部署与恢复参阅 [NAS 部署手册](../../docs/deploy.md)。
 
 ## 运行条件
 
-- Tiptap 技能需要 Git。协作相关示例应结合[项目的自托管方案](../../docs/realtime.md)使用。
 - GitHub Actions Efficiency 做耗时对比需要实际运行记录。仅检查工作流时注明静态分析的局限。
 - Docker Build Strategies 推荐使用 Docker 23 及以上版本和 BuildKit。附带的 `scripts/verify-build.sh` 会实际构建本地镜像，静态审查无需执行。
-- Playwright CLI 需要另行安装 `playwright-cli` 和浏览器。项目里的 `playwright-core` 供现有测试使用。
-- UI UX Pro Max 使用 Python 3 和自带数据。可在仓库根目录运行 `python3 .agents/skills/ui-ux-pro-max/scripts/search.py "text editor" --domain ux` 检查检索功能。
-- Impeccable 的启动脚本会查找匹配的引擎。首次使用可能需要联网下载并校验引擎。第三方声明见 [NOTICE.md](impeccable/NOTICE.md)。
-- 执行 Docker Compose 相关检查需要 Docker 和 Compose v2。Go 和数据库测试环境见[开发文档](../../docs/development.md)。
-
-## Vercel 第三方许可
-
-`vercel-react-best-practices` 和 `web-design-guidelines` 由 Vercel 按 MIT 许可提供。
-
-Copyright (c) Vercel and contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+- Go 测试使用项目指定的 Go 版本。数据库测试使用独立的 `TEST_DATABASE_URL`。使用 Samber 的测试生成示例前，先确认环境提供 `gotests`。
+- Playwright CLI 需要另行安装 `playwright-cli` 和浏览器。项目自动化测试继续使用 `playwright-core`。
