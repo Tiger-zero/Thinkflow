@@ -260,6 +260,7 @@ jobs:
       - name: Run both browser groups on isolated three-service projects
         if: matrix.check == 'browser'
         env:
+          LONGDOC_PROFILE: ${{ github.event_name == 'schedule' && 'weekly' || 'smoke' }}
           THINKFLOW_BROWSER_SUITES: ${{ needs.plan.outputs.suites }}
         run: .github/scripts/browser-tests.sh new-level:smoke new-level:postgres-smoke new-level:collaboration-smoke
       - name: Run deployment checks (${{ needs.plan.outputs.tier }}) [${{ needs.plan.outputs.backup }}/${{ needs.plan.outputs.retention }}]

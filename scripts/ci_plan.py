@@ -39,7 +39,7 @@ TIMER = {
 
 # Only narrow browser coverage for a known set of independent modules. Always
 # cover saves, reopening pages, guest permissions and real-time collaboration.
-CORE = {'workspace', 'save-safety', 'share-preview', 'realtime'}
+CORE = {'workspace', 'save-safety', 'share-preview', 'realtime', 'longdoc'}
 FOCUSED = {
     path: extra.split()
     for paths, extra in (

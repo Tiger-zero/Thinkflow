@@ -7,7 +7,7 @@ import os
 SUITES = {
     'core': (
         'workspace', 'exchange', 'contents', 'templates', 'outline-ui', 'previews',
-        'reading', 'daily', 'realtime', 'knowledge', 'planner', 'reading-extras',
+        'reading', 'daily', 'realtime', 'knowledge', 'planner', 'reading-extras', 'longdoc',
     ),
     'features': (
         'save-safety', 'upload-queue', 'quick-note', 'share-preview', 'editor-actions',

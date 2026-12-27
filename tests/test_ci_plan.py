@@ -53,7 +53,7 @@ class SelectionTest(unittest.TestCase):
     def test_module_selection_and_backend_gate(self):
         ui = classify(['web/MindMap.tsx', 'web/mind-map.css', 'docs/nas.md'])
         self.assertEqual(ui, Plan('ui', publish=True, backend=False,
-                                  suites='mind-map outline-ui realtime save-safety share-preview workspace'))
+                                  suites='longdoc mind-map outline-ui realtime save-safety share-preview workspace'))
         self.assertEqual(classify(['web/MindMap.tsx', 'tests/mind-map.test.mjs']), ui)
         mixed = classify(['server/planner.go', 'web/editor/FootnoteDialog.tsx'])
         self.assertEqual(mixed.tier, 'editor')
@@ -64,10 +64,15 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(classify(['web/unlisted.tsx', 'web/MindMap.tsx']).suites, '*')
         self.assertEqual(classify(['web/MindMap.tsx', 'server/auth.go']), Plan('full', publish=True))
 
+    def test_longdoc_covers_full_and_focused_browser_runs(self):
+        self.assertEqual(select('core').count('longdoc'), 1)
+        focused = classify(['web/editor/Previews.tsx'])
+        self.assertEqual(select('core', focused.suites).count('longdoc'), 1)
+
     def test_browser_groups_cover_each_scenario_once(self):
         all_tests = [test for group in ('core', 'features') for test in select(group)]
         self.assertEqual(len(all_tests), len(set(all_tests)))
-        self.assertGreaterEqual(len(all_tests), 26)
+        self.assertGreaterEqual(len(all_tests), 27)
         for name in all_tests:
             self.assertTrue(Path(f'tests/e2e/{name}.mjs').is_file(), name)
         for path in FOCUSED:
