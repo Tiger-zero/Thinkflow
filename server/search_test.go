@@ -23,6 +23,8 @@ type searchPlanNode struct {
 	Total    float64          `json:"Actual Total Time"`
 	Output   []string         `json:"Output"`
 	Type     string           `json:"Node Type"`
+	Subplan  string           `json:"Subplan Name"`
+	Parent   string           `json:"Parent Relationship"`
 	Index    string           `json:"Index Name"`
 	Table    string           `json:"Relation Name"`
 	Hit      int              `json:"Shared Hit Blocks"`
@@ -84,6 +86,9 @@ func (p searchPlanNode) snippetRows() float64 {
 }
 
 func (p searchPlanNode) steps() []string {
+	if p.Loops == 0 {
+		return nil // A planned scan need not have executed.
+	}
 	name := p.Index
 	if name == "" {
 		name = p.Table
@@ -97,23 +102,38 @@ func (p searchPlanNode) steps() []string {
 
 // PostgreSQL reports inclusive times per loop. Only subtract adjacent
 // nodes within the same loop; a Gather Merge can have multiple sort workers.
+func (p searchPlanNode) sortStages(name string) string {
+	if p.Loops == 0 {
+		return name + "=skipped"
+	}
+	for p.Type != "Sort" && len(p.Children) == 1 {
+		p = p.Children[0]
+	}
+	if p.Type != "Sort" || len(p.Children) != 1 || p.Children[0].Loops != p.Loops {
+		return name + "=unavailable"
+	}
+	filter := p.Children[0].Total
+	return fmt.Sprintf("%s_filter=%.3fms %s_sort=%.3fms %s_loops=%.0f", name, filter, name, p.Total-filter, name, p.Loops)
+}
+
 func (p searchPlanNode) stages() string {
-	n := p
-	for n.Type != "Limit" && len(n.Children) == 1 {
-		n = n.Children[0]
+	var initial, global, selected searchPlanNode
+	for _, child := range p.Children {
+		switch child.Subplan {
+		case "CTE initial":
+			initial = child
+		case "CTE global_hits":
+			global = child
+		default:
+			if child.Parent == "Subquery" {
+				selected = child
+			}
+		}
 	}
-	if n.Type != "Limit" || n.Loops != 1 || p.snippetRows() > p.Rows {
+	if initial.Type != "Limit" || global.Type != "Limit" || selected.Type != "Limit" || selected.Loops != 1 || p.snippetRows() > p.Rows {
 		return "stages=unavailable"
 	}
-	excerpt := p.Total - n.Total
-	for n.Type != "Sort" && len(n.Children) == 1 {
-		n = n.Children[0]
-	}
-	if n.Type != "Sort" || len(n.Children) != 1 || n.Children[0].Loops != n.Loops {
-		return "stages=unavailable"
-	}
-	filter := n.Children[0].Total
-	return fmt.Sprintf("filter=%.3fms sort=%.3fms loops=%.0f excerpt=%.3fms", filter, n.Total-filter, n.Loops, excerpt)
+	return fmt.Sprintf("%s %s excerpt=%.3fms", initial.sortStages("initial"), global.sortStages("global"), p.Total-selected.Total)
 }
 
 // Measure the live PostgreSQL plan without imposing timing thresholds on CI.

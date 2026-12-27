@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -69,65 +70,106 @@ func searchQuery(term string, scoped, dated bool, kind string) (string, string) 
 	if trigram {
 		pattern = "%" + strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(term) + "%"
 	}
+	// No case mapping can produce or change a Han character. Avoid folding
+	// every row for literal searches while preserving mixed-script matching.
+	han := strings.IndexFunc(term, func(r rune) bool { return !unicode.Is(unicode.Han, r) }) == -1
+	literal := func(column, value string) string {
+		if han {
+			return "strpos(" + column + "," + value + ")>0"
+		}
+		return "strpos(lower(" + column + "),lower(" + value + "))>0"
+	}
 	predicate := func(column string) string {
 		if trigram {
 			return "lower(" + column + ") LIKE lower($2::text)"
 		}
-		return "strpos(lower(" + column + "),lower($2::text))>0"
+		return literal(column, "$2::text")
 	}
-	// Keep the unscoped query's index plan. For a subtree, filter the two
-	// sources together *before* applying the workspace-wide result limit.
-	prefix, filter := "", ""
+	// Apply the same visibility and date filters before choosing any pages.
+	// Inline this relation so sparse queries can still start at a GIN index.
+	prefix, filter := "WITH ", ""
 	if scoped {
 		prefix = `WITH RECURSIVE scope(id) AS (
             SELECT id FROM pages WHERE owner_id=$1 AND id=$4 AND deleted_at IS NULL
             UNION
             SELECT p.id FROM pages p JOIN scope s ON p.parent_id=s.id
             WHERE p.owner_id=$1 AND p.deleted_at IS NULL
-        ) `
-		filter = " WHERE id IN (SELECT id FROM scope)"
+        ), `
+		filter = " AND p.id IN (SELECT id FROM scope)"
 	}
-	titleFilter, blockFilter := "", ""
-	switch kind {
-	case "blocks":
-		titleFilter = " AND false"
-		blockFilter = " AND b.type IN ('paragraph','heading','codeBlock')"
-	case "titles":
-		blockFilter = " AND false"
-	}
-	order := "priority,title,id,ordinal"
+	pageOrder := "title,id"
 	if dated {
-		order = "priority,updated_at DESC,title,id,ordinal"
-		predicate := " AND p.updated_at >= $4 AND p.updated_at < $5"
+		pageOrder = "updated_at DESC,title,id"
 		if scoped {
-			predicate = " AND p.updated_at >= $5 AND p.updated_at < $6"
+			filter += " AND p.updated_at >= $5 AND p.updated_at < $6"
+		} else {
+			filter += " AND p.updated_at >= $4 AND p.updated_at < $5"
 		}
-		titleFilter += predicate
-		blockFilter += predicate
 	}
-	imageHits := ""
-	if kind == "" {
-		imageHits = `
+	order := "priority," + pageOrder + ",ordinal"
+	prefix += `visible AS NOT MATERIALIZED (
+        SELECT p.id,p.title,p.updated_at FROM pages p
+        WHERE p.owner_id=$1 AND p.deleted_at IS NULL` + filter + `
+    )`
+	hits := `SELECT p.id,NULL::uuid AS block_id,p.title,p.title AS body,0 AS priority,0 AS ordinal,p.updated_at
+        FROM visible p WHERE ` + predicate("p.title")
+	if kind != "titles" {
+		blockFilter := ""
+		if kind == "blocks" {
+			hits += " AND false"
+			blockFilter = " AND b.type IN ('paragraph','heading','codeBlock')"
+		}
+
+		// All titles outrank all blocks. After those, blocks on the first
+		// ordered pages outrank every remaining block and every OCR match.
+		// Probe by (page_id,ordinal) with the unescaped literal, so a generic
+		// plan cannot repeat a global trigram search for each page.
+		prefix += `, first_pages AS MATERIALIZED (
+        SELECT * FROM visible ORDER BY ` + pageOrder + ` LIMIT 4
+    ), initial AS MATERIALIZED (
+        ` + hits + `
+        UNION ALL
+        SELECT p.id,b.id,p.title,b.body,1,b.ordinal,p.updated_at
+        FROM first_pages p CROSS JOIN LATERAL (
+            SELECT b.id,b.body,b.ordinal FROM blocks b
+            WHERE b.page_id=p.id AND ` + literal("b.body", "$3::text") + blockFilter + `
+            ORDER BY b.ordinal LIMIT 100
+        ) b
+        ORDER BY ` + order + ` LIMIT 100
+    )`
+		// Keep the global top 100 independent of the probe so sparse queries
+		// can use GIN or parallel scans. Only read it if the probe fell short.
+		// Overlapping blocks already occupy slots in initial. OCR never does.
+		rest := `SELECT p.id,b.id AS block_id,p.title,b.body,1 AS priority,b.ordinal,p.updated_at
+        FROM blocks b JOIN visible p ON b.page_id=p.id
+        WHERE ` + predicate("b.body") + blockFilter
+		if kind == "" {
+			rest += `
         UNION ALL
         SELECT p.id,b.id,p.title,a.ocr_text,2,b.ordinal,p.updated_at
-        FROM assets a JOIN blocks b ON a.id=b.image_asset JOIN pages p ON p.id=b.page_id
-        WHERE a.owner_id=$1 AND p.owner_id=$1 AND p.deleted_at IS NULL AND a.ocr_text<>'' AND ` + predicate("a.ocr_text") + blockFilter
+        FROM assets a JOIN blocks b ON a.id=b.image_asset JOIN visible p ON p.id=b.page_id
+        WHERE a.owner_id=$1 AND a.ocr_text<>'' AND ` + predicate("a.ocr_text")
+		}
+		prefix += `, global_hits AS MATERIALIZED (
+        ` + rest + `
+        ORDER BY ` + order + ` LIMIT 100
+    )`
+		hits = `SELECT * FROM initial
+        UNION ALL
+        SELECT * FROM global_hits
+        WHERE (SELECT count(*) FROM initial)<100
+          AND (priority=2 OR id NOT IN (SELECT id FROM first_pages))`
 	}
-	// Put the excerpt outside the bounded query. A frequent substring can
-	// otherwise trigger lower/strpos/substring for every matching block.
-	return prefix + `SELECT id,block_id,title,
+	// Compute excerpts only for the final, ordered result.
+	return prefix + `
+    SELECT id,block_id,title,
         CASE WHEN priority=0 THEN title ELSE
             CASE WHEN priority=2 THEN '图片文字 · ' ELSE '' END ||
             substring(body FROM GREATEST(1,strpos(lower(body),lower($3::text))-24) FOR 125)
         END AS text
-    FROM (SELECT * FROM (
-        SELECT p.id,NULL::uuid AS block_id,p.title,p.title AS body,0 AS priority,0 AS ordinal,p.updated_at
-        FROM pages p WHERE p.owner_id=$1 AND p.deleted_at IS NULL AND ` + predicate("p.title") + titleFilter + `
-        UNION ALL
-        SELECT p.id,b.id,p.title,b.body,1,b.ordinal,p.updated_at
-        FROM blocks b JOIN pages p ON b.page_id=p.id
-        WHERE p.owner_id=$1 AND p.deleted_at IS NULL AND ` + predicate("b.body") + blockFilter + imageHits + `
-    ) hits` + filter + " ORDER BY " + order + " LIMIT 100) selected ORDER BY " + order, pattern
+    FROM (
+        ` + hits + `
+        ORDER BY ` + order + " LIMIT 100) selected ORDER BY " + order, pattern
 }
 
 func (a *App) searchPages(w http.ResponseWriter, r *http.Request) error {
