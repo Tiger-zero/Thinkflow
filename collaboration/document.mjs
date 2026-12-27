@@ -157,7 +157,7 @@ function checkedDocument(draft, cacheable, allowParagraph) {
 
 // Never apply an untrusted update to the shared room before Go authorizes
 // the resulting content. A rejected edit must not appear in a peer's editor.
-export function prepareUpdate(previous, payload, reusable, allowParagraph = false) {
+export function prepareUpdate(previous, payload, reusable, allowParagraph = false, allowPrefix = false) {
   const draft = reusable ?? new Y.Doc()
   try {
     if (!draft.share.size) {
@@ -181,6 +181,17 @@ export function prepareUpdate(previous, payload, reusable, allowParagraph = fals
     const checked = checkedDocument(draft, reusable && state.length <= draftBytes, allowParagraph)
     const snapshot = plainSnapshots.get(draft)
     if (allowParagraph && snapshot) snapshot.seed = reused ? seed : captureSeed(draft, state)
+    if (allowPrefix && reused && checked.paragraph) {
+      // The reusable tail includes the V1 empty delete set. Only omit it
+      // when the previous committed snapshot has the exact same bytes.
+      const tailBytes = seed.frame.length + 1
+      const prefixBytes = state.length - tailBytes
+      if (tailBytes >= 65536 && tailBytes < previous.length && previous.length <= draftBytes &&
+          state.length <= draftBytes && prefixBytes > 0 && prefixBytes <= 16384 &&
+          Buffer.compare(previous.subarray(-tailBytes), state.subarray(-tailBytes)) === 0) {
+        checked.statePrefix = { baseBytes: previous.length, tailBytes, stateBytes: state.length }
+      }
+    }
     return { state, ...checked }
   } catch (error) {
     plainSnapshots.delete(draft)
