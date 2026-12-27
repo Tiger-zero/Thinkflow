@@ -16,7 +16,8 @@ MOUNTS = {
 APP_DB_ENV = {'DB_NAME': 'thinkflow', 'DB_USER': 'thinkflow_app', 'DB_PASSWORD': ''}
 POSTGRES_ENV = {**APP_DB_ENV, 'POSTGRES_PASSWORD': ''}
 COLLAB_ENV = {'COLLAB_SECRET': ''}
-APP_ENV = {**APP_DB_ENV, **COLLAB_ENV, 'COLLAB_URL': 'http://collaboration:1234'}
+APP_ENV = {**APP_DB_ENV, **COLLAB_ENV, 'COLLAB_URL': 'http://collaboration:1234',
+           'THINKFLOW_TEMPLATE_COPY_V1': '0'}
 
 
 def render(root, *, identity=None):

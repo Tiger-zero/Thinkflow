@@ -72,6 +72,10 @@ class ComposeTest(unittest.TestCase):
     def test_no_embedded_collaboration_secret(self):
         self.reject('COLLAB_SECRET: ""', 'COLLAB_SECRET: "unsafe"', 'app environment')
 
+    def test_template_copy_is_opt_in(self):
+        check(self.root)
+        self.reject('THINKFLOW_TEMPLATE_COPY_V1: "0"', 'THINKFLOW_TEMPLATE_COPY_V1: "1"', 'app environment')
+
     def test_wait_for_collaboration(self):
         self.reject('collaboration: {condition: service_healthy}', 'collaboration: {condition: service_started}',
                     'healthy collaboration')
@@ -92,7 +96,8 @@ class ComposeTest(unittest.TestCase):
         services = render(self.root)['services']
         self.assertEqual(services['app']['environment'],
                          {**business, 'PUID': '1000', 'PGID': '1000',
-                          'COLLAB_URL': 'http://collaboration:1234', 'COLLAB_SECRET': secret})
+                          'COLLAB_URL': 'http://collaboration:1234', 'COLLAB_SECRET': secret,
+                          'THINKFLOW_TEMPLATE_COPY_V1': '0'})
         self.assertEqual(services['collaboration']['environment'], {'COLLAB_SECRET': secret})
         self.assertEqual(services['postgres']['environment'],
                          {**business, 'POSTGRES_PASSWORD': admin})
