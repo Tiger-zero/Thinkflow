@@ -15,7 +15,6 @@ import { feature } from './feature'
 import Sidebar from './Sidebar'
 import {
   api,
-  copyDoc,
   list,
   read,
   store,
@@ -483,7 +482,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
   }
   async function saveConflictCopy(w: Writer) {
     const seq = w.seq, navigation = request.current
-    const copyId = await createPage(w.page.title + '（草稿副本）', copyDoc(w.doc, w.page.id), w.page.parentId || undefined)
+    const copyId = await createPage(w.page.title + '（草稿副本）', w.copyDraft(location.origin), w.page.parentId || undefined)
     if (navigation !== request.current || activeRef.current !== w) return
     close()
     // The source stays editable during both the POST and the subsequent read.
@@ -904,7 +903,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
                   <button
                     disabled={busy}
                     onClick={() =>
-                      actionable(() => create(d.title + '（找回的草稿）', copyDoc(d.doc, active.page.id)))
+                      actionable(() => create(d.title + '（找回的草稿）', active.copyDraft(location.origin, d)))
                     }
                   >
                     另存为新页

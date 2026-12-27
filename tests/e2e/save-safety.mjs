@@ -190,6 +190,59 @@ test('冲突另存期间继续输入，副本保留点击时快照，原草稿�
   assert.equal(await editor.textContent(), '另一窗口')
 })
 
+for (const restored of [false, true]) {
+  test('草稿另存只更新副本内的链接，' + (restored ? '站点已恢复' : '来源实例一致'), async t => {
+    const { page, api, id, path, button, ready, append, server } = await fixture(t, '初版')
+    const { instanceId } = await api(path)
+    const origin = new URL(baseURL).origin, target = randomUUID()
+    const anchor = '#b-' + target, local = '/p/' + id + anchor
+    const outside = ['https://other.example' + local, origin + '/p/' + randomUUID() + anchor,
+      origin + '/p/' + id + '?mode=view' + anchor]
+    const body = doc('目标段')
+    body.content[0].attrs = { id: target }
+    for (const href of [anchor, local, origin + local, ...outside]) {
+      body.content.push({ type: 'paragraph', content: [{ type: 'text', text: '跳转', marks: [{ type: 'link', attrs: { href } }] }] })
+    }
+    const save = (baseVersion, doc) => api(path + '/content', 'PUT', { baseVersion, baseInstanceId: instanceId, key: randomUUID(), doc })
+    await save(1, body)
+    await page.reload()
+    await ready()
+    await save(2, doc('另一窗口'))
+    if (restored) {
+      await page.route('**/api/' + path + '/content', route => route.fulfill({
+        status: 409, json: { doc: doc('另一窗口'), version: 3, instanceId: randomUUID() },
+      }), { times: 1 })
+    }
+    await append('草稿')
+    const copy = button('将草稿另存为新页')
+    await copy.waitFor()
+    async function checkCopy(tab, action) {
+      const [response] = await Promise.all([
+        tab.waitForResponse(r => r.url().endsWith('/api/pages') && r.request().method() === 'POST'),
+        action.click(),
+      ])
+      assert.equal(response.status(), 201)
+      const { id: copyId } = await response.json()
+      await tab.waitForURL('/p/' + copyId)
+      const { doc: result } = await api('pages/' + copyId)
+      const updated = '#b-' + result.content[0].attrs.id
+      assert.notEqual(updated, anchor)
+      assert.deepEqual(result.content.slice(1).map(n => n.content[0].marks[0].attrs.href),
+        [updated, updated, restored ? origin + local : updated, ...outside])
+    }
+    if (!restored) {
+      const other = await page.context().newPage()
+      other.setDefaultTimeout(8000)
+      await other.goto('/p/' + id)
+      await other.getByRole('button', { name: '找回其他草稿' }).click()
+      await checkCopy(other, other.getByRole('button', { name: '另存为新页', exact: true }))
+      await other.close()
+    }
+    await checkCopy(page, copy)
+    await server(['另一窗口'], 3)
+  })
+}
+
 async function lostReceipt(t) {
   const f = await fixture(t, '第一版')
   const { page, api, path, append, button, server } = f

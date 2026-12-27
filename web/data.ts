@@ -1,5 +1,6 @@
 import type { Node as EditorNode } from '@tiptap/pm/model'
 import { uuid } from './uuid.js'
+import { remapCopiedHref, type LinkSource } from './links'
 import { applyEdit, matchesEdit, type BlockEdit } from './editor/changes'
 export { uuid }
 
@@ -159,6 +160,7 @@ export interface Draft {
   title: string
 }
 type Conflict = Pick<Snapshot, 'doc' | 'version' | 'instanceId'>
+type DraftContent = Pick<Draft, 'doc' | 'baseInstanceId' | 'pending'>
 export class Writer {
   initialKey = uuid()
   doc: Doc
@@ -343,19 +345,25 @@ export class Writer {
     clearTimeout(this.timer)
     if (!this.stopped && this.dirty && !this.conflict) this.timer = setTimeout(() => void this.flush(), delay)
   }
-  private get unknownBaseline() {
-    return !this.baseInstanceId || this.baseInstanceId !== this.page.instanceId ||
-      (this.pending && this.pending.baseInstanceId !== this.baseInstanceId)
+  private knownBaseline(draft: DraftContent = this) {
+    return !!draft.baseInstanceId && draft.baseInstanceId === this.page.instanceId &&
+      (!draft.pending || draft.pending.baseInstanceId === draft.baseInstanceId)
+  }
+  copyDraft(origin: string, draft: DraftContent = this) {
+    // The page key survives a restore, but the server at this origin may have changed.
+    const sameInstance = this.knownBaseline(draft) &&
+      (!this.conflict || this.conflict.instanceId === draft.baseInstanceId)
+    return copyDoc(draft.doc, { pageId: this.page.id, origin: sameInstance ? origin : undefined })
   }
   private compare({ doc, version, instanceId }: Conflict) {
     this.conflict = { doc, version, instanceId }
     this.status = '保存版本冲突'
   }
   get instanceConflict() {
-    return this.unknownBaseline || this.conflict?.instanceId !== this.baseInstanceId
+    return !this.knownBaseline() || this.conflict?.instanceId !== this.baseInstanceId
   }
   checkBaseline() {
-    if (this.dirty && this.unknownBaseline) this.compare(this.page)
+    if (this.dirty && !this.knownBaseline()) this.compare(this.page)
   }
   async flush() {
     clearTimeout(this.timer)
@@ -373,7 +381,7 @@ export class Writer {
     let confirmed = false
     try {
       // A draft opened from an offline cache has not seen a live baseline yet.
-      if (this.unknownBaseline) {
+      if (!this.knownBaseline()) {
         this.compare(await api<Snapshot>('pages/' + this.page.id))
         return
       }
@@ -453,7 +461,7 @@ export class Writer {
     await deletion
   }
 }
-export function copyDoc(doc: Doc, sourcePage?: string): Doc {
+export function copyDoc(doc: Doc, source: LinkSource = {}): Doc {
   const result = structuredClone(doc)
   const ids = new Map<string, string>()
   function walk(node: any, visit: (node: any) => void) {
@@ -463,7 +471,7 @@ export function copyDoc(doc: Doc, sourcePage?: string): Doc {
   walk(result, (n) => {
     if (n.attrs?.id) {
       const id = uuid()
-      ids.set(n.attrs.id, id)
+      ids.set(String(n.attrs.id).toLowerCase(), id)
       n.attrs.id = id
     }
   })
@@ -472,9 +480,7 @@ export function copyDoc(doc: Doc, sourcePage?: string): Doc {
       if (m.type !== 'link') continue
       const href = m.attrs?.href
       if (typeof href !== 'string') continue
-      const match = href.match(/^(?:\/p\/([^/#]+))?#b-([\w-]+)$/)
-      if (match && (!match[1] || match[1] === sourcePage) && ids.has(match[2]))
-        m.attrs.href = '#b-' + ids.get(match[2])
+      m.attrs.href = remapCopiedHref(href, ids, source)
     }
   })
   return result
