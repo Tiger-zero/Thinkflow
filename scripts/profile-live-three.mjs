@@ -176,20 +176,35 @@ try {
   await online(pages)
   stage = 'setup'
   const metrics = {keys, database:[]}
+  if (db) {
+    // Since 018 the view reconstructs complete values. Measuring the size
+    // of those expressions would report a materialized copy, not storage.
+    const {rows:[source]} = await db.query(`
+      SELECT storage IS NOT NULL AS migrated, has_table_privilege(storage,'SELECT') AS readable
+      FROM (SELECT to_regclass('public.live_storage') AS storage) AS tables`)
+    metrics.databaseSource = !source.migrated ? 'legacy' : source.readable ? 'storage' : 'view'
+  }
   let previous
   async function mark() {
     if (!db) return
+    const storage = metrics.databaseSource === 'storage'
+    const view = metrics.databaseSource === 'view'
     // WAL is cluster-wide, never attribute it to an individual query.
     const {rows:[row]} = await db.query(`
       WITH mark AS MATERIALIZED (SELECT pg_current_wal_insert_lsn() AS pos)
-      SELECT pos, seq::int, octet_length(state) AS "stateBytes", pg_column_size(pending) AS "pendingBytes",
+      SELECT pos, seq::int, CASE WHEN $3 THEN pending IS NULL END AS archived,
+        ${storage ? 'COALESCE(octet_length(state_prefix)+tail_bytes,octet_length(state))' : 'octet_length(state)'} AS "stateBytes",
+        ${view ? 'NULL' : 'pg_column_size(state)'} AS "stateStoredBytes",
+        ${view ? 'NULL' : 'pg_column_size(pending)'} AS "pendingBytes",
+        ${storage ? 'pg_column_size(state_prefix)' : 'NULL'} AS "prefixBytes",
+        ${storage ? 'pg_column_size(edits)' : 'NULL'} AS "editsBytes",
         pg_wal_lsn_diff(pos,$2::pg_lsn)::float8 AS "clusterWalBytes"
-      FROM live_documents, mark WHERE page_id=$1`, [id, previous])
-    const {pos, ...values} = row
+      FROM public.${storage ? 'live_storage' : 'live_documents'}, mark WHERE page_id=$1`, [id, previous, stage === 'stop'])
+    const {pos, archived, ...values} = row
     previous = pos
     const prior = metrics.database.at(-1)
     if (stage === 'stop' || stage === 'rejoin') assert.equal(values.seq, prior.seq)
-    if (stage === 'stop') assert.equal(values.pendingBytes, null)
+    if (stage === 'stop') assert.equal(archived, true)
     metrics.database.push({stage, ...values})
   }
   const lengths = [0,0,0]
