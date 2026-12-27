@@ -39,7 +39,7 @@ func TestLiveBinaryCommitAndCheckpoint(t *testing.T) {
 	ticket := parsePageResult[M](t, owner.call(t, "POST", path+"/live", nil, 200))
 	ticket["action"] = "join"
 	join := node.call(t, "POST", "live/internal", ticket, 200)
-	if info := parsePageResult[M](t, join); info["binaryCommit"] != true || info["timing"] != nil {
+	if info := parsePageResult[M](t, join); info["binaryCommit"] != true || info["statePrefix"] != true || info["timing"] != nil {
 		t.Fatal("missing binary capability or unexpected diagnostics")
 	}
 	writer := parsePageResult[liveJoin](t, join)
@@ -246,13 +246,20 @@ func TestLiveParagraphBounds(t *testing.T) {
 // Two deliveries can race on the same cached snapshot. Exactly one may
 // advance the sequence, and its text, Yjs state and index must stay paired.
 func TestLiveBinaryConcurrentParagraphs(t *testing.T) {
+	t.Run("full", func(t *testing.T) { concurrentParagraphs(t, nil) })
+	t.Run("prefix", func(t *testing.T) { concurrentParagraphs(t, bytes.Repeat([]byte{0xa1}, 65536)) })
+}
+
+func concurrentParagraphs(t *testing.T, tail []byte) {
 	a, owner, node, _ := liveApp(t)
 	id := owner.create(t, "并发编辑", nil)
 	grantLink(t, owner, id, "write")
 	editor := node.connect(t, owner.call(t, "POST", "pages/"+id+"/live", nil, 200))
 	block := uuid.NewString()
 	// Seed through the legacy transport, then switch to binary commit.
-	node.call(t, "POST", "live/internal", editor.action("commit", 0, plainBody([]string{block}, "原文")), 200)
+	seed := editor.action("commit", 0, plainBody([]string{block}, "原文"))
+	seed["state"] = append([]byte{1, 2, 3}, tail...)
+	node.call(t, "POST", "live/internal", seed, 200)
 	start := make(chan struct{})
 	type result struct {
 		status int
@@ -260,10 +267,14 @@ func TestLiveBinaryConcurrentParagraphs(t *testing.T) {
 	}
 	done := make(chan result, 2)
 	for _, text := range []string{"甲", "乙"} {
-		frame := binaryFrame(t, M{
+		header := M{
 			"action": "commit", "room": editor.Room, "ticket": editor.Permit, "seq": 1,
 			"paragraph": M{"index": 0, "id": block, "text": text},
-		}, []byte(text))
+		}
+		if tail != nil {
+			header["statePrefix"] = M{"baseBytes": 3 + len(tail), "tailBytes": len(tail), "stateBytes": len(text) + len(tail)}
+		}
+		frame := binaryFrame(t, header, []byte(text))
 		go func() {
 			req := httptest.NewRequest("POST", "/api/live/internal", bytes.NewReader(frame))
 			req.Header.Set("Content-Type", liveBinary)
@@ -289,7 +300,7 @@ func TestLiveBinaryConcurrentParagraphs(t *testing.T) {
         FROM live_documents d JOIN blocks b ON b.page_id=d.page_id WHERE d.page_id=$1 AND b.id=$2`, id, block).
 		Scan(&seq, &state, &pending, &indexed)
 	current := a.live.previousIndex(editor.Room, 2)
-	if err != nil || seq != 2 || string(state) != winner.text || pending != winner.text || indexed != winner.text ||
+	if err != nil || seq != 2 || !bytes.Equal(state, append([]byte(winner.text), tail...)) || pending != winner.text || indexed != winner.text ||
 		current == nil || len(current.blocks) != 1 || current.blocks[0].Body != winner.text {
 		t.Fatal("committed snapshot and cache disagree", seq, pending, indexed, err)
 	}

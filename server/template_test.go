@@ -201,7 +201,7 @@ func TestTemplateCopyPendingAndAssets(t *testing.T) {
 			}}}},
 			{"type": "image", "attrs": M{"id": image, "assetId": asset, "src": "/api/assets/" + asset}},
 		}}
-		if _, err := a.db.Exec(t.Context(), `INSERT INTO live_documents(page_id,pending) VALUES($1,$2)
+		if _, err := a.db.Exec(t.Context(), `INSERT INTO live_storage(page_id,pending) VALUES($1,$2)
           ON CONFLICT(page_id) DO UPDATE SET pending=EXCLUDED.pending`, src.ID, pending); err != nil {
 			t.Fatal(err)
 		}

@@ -21,6 +21,17 @@ type liveParagraph struct {
 	ID, Text string
 }
 
+// Only negotiated binary paragraph commits may omit the unchanged suffix.
+// Bound every field before doing any arithmetic on untrusted lengths.
+type livePrefix struct {
+	BaseBytes, TailBytes, StateBytes int
+}
+
+func (p livePrefix) valid(n int) bool {
+	return n <= 16<<10 && p.TailBytes >= 64<<10 && p.TailBytes < p.BaseBytes &&
+		p.BaseBytes <= 1<<20 && p.StateBytes <= 1<<20 && p.StateBytes == n+p.TailBytes
+}
+
 // A negotiated commit is a uint32 BE JSON length, the JSON metadata and
 // the raw Yjs state to EOF. Legacy JSON, including gzip, is still accepted.
 // Only this strict decoder can populate the private paragraph field.
@@ -47,6 +58,7 @@ func (b *liveRequest) read(r *http.Request) error {
 		Seq                  *int64
 		Doc                  json.RawMessage
 		Paragraph            *liveParagraph
+		StatePrefix          json.RawMessage
 	}
 	dec := json.NewDecoder(bytes.NewReader(meta))
 	dec.DisallowUnknownFields()
@@ -70,6 +82,15 @@ func (b *liveRequest) read(r *http.Request) error {
 	}
 	if state.Len() > liveLimit || len(header.Doc) > liveLimit {
 		return fail(413, "协作文档过大")
+	}
+	if len(header.StatePrefix) != 0 {
+		var p livePrefix
+		prefix := json.NewDecoder(bytes.NewReader(header.StatePrefix))
+		prefix.DisallowUnknownFields()
+		if header.Paragraph == nil || prefix.Decode(&p) != nil || !p.valid(state.Len()) {
+			return invalid
+		}
+		b.prefix = &p
 	}
 	b.Action, b.Room, b.Ticket, b.Seq = header.Action, header.Room, header.Ticket, header.Seq
 	b.Doc, b.State, b.paragraph = header.Doc, state.Bytes(), header.Paragraph

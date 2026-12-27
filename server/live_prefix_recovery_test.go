@@ -160,6 +160,27 @@ func TestLivePrefixRecovery(t *testing.T) {
 		})
 	}
 
+	t.Run("mismatched patch rolls back", func(t *testing.T) {
+		r := newPrefixRecoveryRoom(t)
+		ctx := t.Context()
+		// Simulate an out-of-band change to the base. Never archive stale
+		// prose, or clear the only copy of the confirmed edit on failure.
+		backupSQL(t, r.app, `UPDATE live_storage
+			SET pending=jsonb_set(pending,'{content,0,attrs,id}',to_jsonb(gen_random_uuid()))
+			WHERE page_id=$1`, r.page.ID)
+		r.node.call(t, "POST", "live/internal", r.visitor.action("checkpoint", 2, nil), 500)
+		if err := r.app.maintenance(ctx, func(tx pgx.Tx) error { return r.app.recoverLive(ctx, tx) }); err == nil {
+			t.Fatal("recovery accepted a patch for a different paragraph")
+		}
+		var intact bool
+		err := r.app.db.QueryRow(ctx, `SELECT head_version=1 AND seq=2 AND state_prefix IS NOT NULL
+			AND guest AND pending IS NOT NULL AND edits#>>'{0,1}'='访客的修改🌿'
+			FROM pages JOIN live_storage ON page_id=id WHERE page_id=$1`, r.page.ID).Scan(&intact)
+		if err != nil || !intact {
+			t.Fatal("failed checkpoint consumed the pending edit", err)
+		}
+	})
+
 	t.Run("revoke", func(t *testing.T) {
 		r := newPrefixRecoveryRoom(t)
 		r.owner.call(t, "DELETE", "pages/"+r.page.ID+"/share", nil, 200)

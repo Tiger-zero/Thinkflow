@@ -466,7 +466,7 @@ func TestBackupPostPublicationWrites(t *testing.T) {
 	     FROM pg_attribute CROSS JOIN pg_settings
 	     WHERE name='default_toast_compression' AND (
 	        (attrelid='page_versions'::regclass AND attname='doc') OR
-	        (attrelid='live_documents'::regclass AND attname IN ('state','pending'))))`).Scan(&original, &compressed)
+	        (attrelid='live_storage'::regclass AND attname IN ('state','pending'))))`).Scan(&original, &compressed)
 	if err != nil || !original || !compressed {
 		t.Fatal("restore changed snapshot or compression policy", err)
 	}

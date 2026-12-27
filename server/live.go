@@ -172,7 +172,7 @@ func (a *App) liveTicket(w http.ResponseWriter, r *http.Request) error {
 				return fail(403, "此页面未开启读写分享")
 			}
 		}
-		if _, err := tx.Exec(ctx, "INSERT INTO live_documents(page_id) VALUES ($1) ON CONFLICT DO NOTHING", g.page); err != nil {
+		if _, err := tx.Exec(ctx, "INSERT INTO live_storage(page_id) VALUES ($1) ON CONFLICT DO NOTHING", g.page); err != nil {
 			return err
 		}
 		return tx.QueryRow(ctx, "SELECT "+roomName+" FROM live_documents WHERE page_id=$1", g.page).Scan(&g.room)
@@ -197,6 +197,7 @@ type liveRequest struct {
 	State                []byte
 	timing               *liveTiming
 	paragraph            *liveParagraph
+	prefix               *livePrefix
 	checked              *document
 	plainSize            int
 }
@@ -255,6 +256,7 @@ func (a *App) liveInternal(w http.ResponseWriter, r *http.Request) error {
 			result["guest"] = g.guest
 			result["gzip"] = true
 			result["binaryCommit"] = true
+			result["statePrefix"] = true
 		case "check":
 		case "commit", "checkpoint":
 			if b.Seq == nil || *b.Seq != room.seq {
@@ -265,7 +267,7 @@ func (a *App) liveInternal(w http.ResponseWriter, r *http.Request) error {
 					return inspectionErr
 				}
 				room.prior = a.live.previousIndex(g.room, room.seq)
-				if b.paragraph != nil && !b.applyParagraph(room.prior) {
+				if b.paragraph != nil && (!room.matchesPrefix(b.prefix) || !b.applyParagraph(room.prior)) {
 					// A cache miss does not advance seq. Only this explicit
 					// response permits a full retry at the same sequence.
 					result["needDoc"] = true
