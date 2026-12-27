@@ -1,0 +1,5 @@
+* linguist-vendored
+*.sh text eol=lf
+impeccable/scripts/impeccable text eol=lf
+*.cmd text eol=crlf
+playwright-cli/LICENSE text eol=lf
