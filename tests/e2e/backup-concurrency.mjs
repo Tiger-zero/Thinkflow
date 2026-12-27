@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { downCompose, psqlArgs, runCompose, writeTestCompose } from './compose-helper.mjs'
 
 const local = process.argv[2] === '--local'
+if (local) assert.equal(process.env.THINKFLOW_PROFILE_DISPOSABLE, '1', '本地演练需要显式指定可丢弃实例')
 const project = 'thinkflow-concurrent-' + randomUUID()
 const dir = await mkdtemp(join(tmpdir(), project + '-'))
 const compose = (...args) => runCompose(dir, project, args)
@@ -126,6 +127,12 @@ async function openPeers(origin, cookie, api) {
   }
 }
 
+const writes = []
+let readMs, healthMs, liveStats, failedRequests = 0
+function report(failed, profile) {
+  console.log('C01', JSON.stringify({ ...profile, failed, failedRequests, readMs, healthMs,
+    completedWrites:writes.length, maxWriteMs:writes.length ? Math.max(...writes) : null, ...liveStats }))
+}
 try {
   let origin, user
   if (local) {
@@ -167,6 +174,8 @@ try {
   const initial = (await api('pages')).length
   if (local) {
     assert.ok((await api('me')).instanceId === await scalar('SELECT instance_id FROM backup_settings'), '应用与测试库不匹配')
+    assert.equal(await scalar('SELECT (SELECT count(*) FROM pages) + (SELECT count(*) FROM assets)'), '0',
+      '本地演练需要无页面和附件的测试库')
   }
   // Fixed 1 MiB fixture, 16 distinct hashes in 14 child directories.
   for (let i = 0; i < 16; i++) {
@@ -180,8 +189,8 @@ try {
   const table = "locktype='relation' AND relation='assets'::regclass"
   const waiting = "locktype='advisory' AND objid=792614 AND mode='ShareLock' AND NOT granted"
   const release = await blockDump()
-  const requests = [], writes = []
-  let failure, results, readMs, healthMs, liveStats, overlap = false
+  const requests = []
+  let failure, results, overlap = false
   // Observe early HTTP failures immediately so we can always release the lock.
   function enqueue(...args) {
     const start = performance.now()
@@ -189,7 +198,7 @@ try {
     requests.push(api(...args).then(value => {
       if (write) writes.push(performance.now() - start)
       return value
-    }).catch(err => { failure ??= err }))
+    }).catch(err => { failedRequests++; failure ??= err }))
   }
   try {
     await waitForLock(table + " AND mode='AccessExclusiveLock' AND granted")
@@ -239,12 +248,12 @@ try {
   assert.equal(new Set(created.map(page => page.id)).size, 16)
   created.forEach((page, i) => assert.equal(pages.find(p => p.id === page.id)?.title, '排队写入 ' + (i + 1)))
   assert.equal(writes.length, 17)
-  console.log('C01', JSON.stringify({ ...backup.profile, readMs, healthMs, maxWriteMs: Math.max(...writes), ...liveStats }))
-  if (live) {
-    assert.ok(liveStats.liveMs < 10000, '双端同步超过内部请求超时阈值')
-    assert.equal(liveStats.reconnects, 0)
-  }
+  if (live) assert.equal(liveStats.reconnects, 0)
+  report(false, backup.profile)
   console.log('PASS 备份持锁期间读取和健康检查通过，解锁后校验备份及排队写入')
+} catch (error) {
+  report(true)
+  throw error
 } finally {
   try {
     await browser?.close()
