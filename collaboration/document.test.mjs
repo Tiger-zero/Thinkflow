@@ -351,3 +351,24 @@ test('a split and merged surrogate pair cannot reuse stale state or another para
     } finally { draft.destroy(); replica.destroy() }
   }
 })
+
+test('seed encoder defers to Yjs for client zero and multibyte client counts', () => {
+  for (const last of [0, 128]) {
+    let state = paragraphs(256)
+    const draft = new Y.Doc(), replica = new Y.Doc()
+    try {
+      Y.applyUpdate(replica, state)
+      const text = replica.getXmlFragment('default').get(100).get(0)
+      let payload
+      replica.on('update', u => { payload = u })
+      const ids = last === 0 ? [2, 3, 0] : Array.from({length:127}, (_, i) => i + 2)
+      for (const id of ids) {
+        replica.clientID = id
+        text.insert(text.length, '文')
+        state = prepareUpdate(state, payload, draft, true).state
+        assert.deepEqual(state, Y.encodeStateAsUpdate(draft))
+      }
+      assert.equal(draft.store.clients.size, ids.length + 1)
+    } finally { replica.destroy(); draft.destroy() }
+  }
+})
