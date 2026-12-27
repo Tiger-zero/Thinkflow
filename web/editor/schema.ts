@@ -7,7 +7,7 @@ import UniqueID from '@tiptap/extension-unique-id'
 import { Plugin } from '@tiptap/pm/state'
 import { Slice } from '@tiptap/pm/model'
 import { duplicateFragment, foldPlugin, uploadPositions } from './sections'
-import { assetPath, isInternalHref } from '../links'
+import { isInternalHref, localAssetId } from '../links'
 
 export function validHref(href: string): boolean {
   // Keep internal route names case-sensitive and reject malformed escapes
@@ -22,7 +22,7 @@ export function hostedImage(src: string | null): string | null {
   if (!src) return null
   try {
     const url = new URL(src, location.href)
-    return url.origin === location.origin ? assetPath.exec(url.pathname)?.[1] ?? null : null
+    return url.origin === location.origin ? localAssetId(url.pathname) ?? null : null
   } catch { return null }
 }
 const ManuscriptImage = Image.extend({

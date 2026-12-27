@@ -4,6 +4,7 @@ import { gfm } from 'micromark-extension-gfm'
 import { toMarkdown } from 'mdast-util-to-markdown'
 import { uuid } from './uuid.js'
 import { validHref } from './editor/schema'
+import { isId, localAssetId, remapCopiedHref } from './links'
 
 export type DocNode = {
   type: string
@@ -13,12 +14,9 @@ export type DocNode = {
   content?: DocNode[]
 }
 type Md = { type: string, children?: Md[], [key: string]: any }
-const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
-export const isId = (v: unknown): v is string => typeof v === 'string' && uuidPattern.test(v)
-const localAsset = /^\/api\/assets\/([a-f\d-]+)$/i
 export function assetId(node: DocNode) {
-  const id = node.attrs?.assetId || localAsset.exec(node.attrs?.src || '')?.[1]
-  return isId(id) ? id : null
+  const id = node.attrs?.assetId || localAssetId(node.attrs?.src || '')
+  return isId(id) ? id.toLowerCase() : null
 }
 export function safeLink(value: unknown): string | null {
   if (typeof value !== 'string' || /[\x00-\x20\\]/.test(value) || !validHref(value)) return null
@@ -84,12 +82,12 @@ export function readMarkdown(input: string) {
         let inlines: DocNode[] = []
         for (const child of c) {
           const v = reference(child)
-          const id = localAsset.exec(v.url || '')?.[1]
-          if (v.type === 'image' && isId(id)) {
+          const id = localAssetId(v.url || '')
+          if (v.type === 'image' && id) {
             if (inlines.length) result.push(paragraph(inlines))
             inlines = []
             result.push(block('image', [], {assetId:id,src:v.url,alt:v.alt || '',title:v.title || null}))
-          } else if (v.type === 'link' && c.length === 1 && isId(id)) {
+          } else if (v.type === 'link' && c.length === 1 && id) {
             result.push(block('attachment', [], {assetId:id, name:inline(v).map(textOf).join('') || '附件'}))
           } else inlines.push(...inline(v))
         }
@@ -147,8 +145,8 @@ export function readMarkdown(input: string) {
     if (n.marks) n.marks = n.marks.map(m => {
       const href = m.attrs?.href
       if (m.type === 'link' && typeof href === 'string' && href.startsWith('#b-')) {
-        const mapped = anchors.get(href.slice(3))
-        if (mapped) return {type:'link',attrs:{href:'#b-'+mapped}}
+        const mapped = remapCopiedHref(href, anchors, {})
+        if (mapped !== href) return {type:'link',attrs:{href:mapped}}
         warnings.add('文中有未找到目标的块定位链接。')
       }
       return m

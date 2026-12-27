@@ -25,6 +25,7 @@ try{
   const initial={type:'doc',content:[
     {type:'heading',attrs:{level:2,id:head},content:[{type:'text',text:'图片安装'}]},
     {type:'paragraph',attrs:{id:randomUUID()},content:[{type:'text',text:'定位标题'}]},
+    {type:'paragraph',attrs:{id:randomUUID()},content:[{type:'text',text:'阅读模式'}]},
     {type:'paragraph',attrs:{id:randomUUID()},content:[{type:'text',text:'跨页',marks:[{type:'link',attrs:{href:other}}]}]},
   ]}
   const {id}=await json(await api.post('/api/pages',{data:{title,doc:initial}}))
@@ -43,13 +44,24 @@ try{
   await tab.getByText('已复制块链接。').waitFor()
   const copied=await tab.evaluate(()=>navigator.clipboard.readText())
   assert.equal(copied,origin+'/p/'+id+'#b-'+head)
-  await editor.locator('p').first().click()
-  await tab.keyboard.press('End')
-  await tab.keyboard.press('Shift+Home')
-  await tab.getByRole('button',{name:'插入链接',exact:true}).click()
-  await tab.getByLabel('链接地址').fill(copied)
-  await tab.getByRole('button',{name:'应用',exact:true}).click()
-  await editor.locator('a[href="'+copied+'"]').waitFor()
+  const reading=origin+'/p/'+id+'?mode=read#b-'+head
+  for(const [label,href] of [['定位标题',copied],['阅读模式',reading]]) {
+    await editor.getByText(label,{exact:true}).click()
+    await tab.keyboard.press('End')
+    await tab.keyboard.press('Shift+Home')
+    await tab.getByRole('button',{name:'插入链接',exact:true}).click()
+    await tab.getByLabel('链接地址').fill(href)
+    await tab.getByRole('button',{name:'应用',exact:true}).click()
+    await editor.locator('a[href="'+href+'"]').waitFor()
+  }
+  // A query URL must reach the browser intact. Stop native navigation after the editor handles the click.
+  const intercepted=await editor.locator('a[href="'+reading+'"]').evaluate(a=>{
+    let handled
+    document.addEventListener('click',e=>{handled=e.defaultPrevented;e.preventDefault()},{once:true})
+    a.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,ctrlKey:true}))
+    return handled
+  })
+  assert.equal(intercepted,false,'带参数的完整地址不应被编辑器截成锚点')
   await editor.locator('p').first().click()
   await tab.keyboard.press('End')
   const chooser=tab.waitForEvent('filechooser')
@@ -73,6 +85,7 @@ try{
   const markdown=await exportFile('下载 Markdown'),zip=await exportFile('下载图文 ZIP')
   assert.ok(markdown.toString().includes('图片安装'))
   assert.ok(markdown.toString().includes('[定位标题](#b-'+head+')'))
+  assert.ok(markdown.toString().includes('[阅读模式]('+reading+')'))
   assert.ok(markdown.toString().includes(other))
   const archive=unzipSync(zip)
   const manifest=JSON.parse(strFromU8(archive['manifest.json']))
@@ -96,7 +109,11 @@ try{
   const download=await api.get(restoredImage.attrs.src)
   assert.ok(download.ok())
   assert.deepEqual(await download.body(),png)
-  assert.equal(fromZip.doc.content.find(n=>n.type==='paragraph').content[0].marks[0].attrs.href,'#b-'+fromZip.doc.content[0].attrs.id)
+  const zipAnchor='#b-'+fromZip.doc.content[0].attrs.id
+  assert.equal(fromZip.doc.content.find(n=>n.type==='paragraph').content[0].marks[0].attrs.href,zipAnchor)
+  assert.equal(await editor.getByText('阅读模式',{exact:true}).getAttribute('href'),reading)
+  await editor.locator('a[href="'+zipAnchor+'"]').click({modifiers:['Control']})
+  await tab.waitForURL('/p/'+fromZip.id+zipAnchor)
   const foreign='https://example.org/p/'+id+'#b-'+head
   const extra=['[![Build](https://example.org/status.png)](https://example.org/build)',
     '> <script>omit()</script>', '[跨站]('+foreign+')'].join('\n\n')
@@ -108,6 +125,7 @@ try{
   assert.equal(fromMd.doc.content.find(n=>n.type==='blockquote').content[0].type,'paragraph')
   const anchor='#b-'+fromMd.doc.content[0].attrs.id
   assert.equal(marks('定位标题')[0].attrs.href,anchor)
+  assert.equal(marks('阅读模式')[0].attrs.href,reading)
   assert.equal(marks('跨页')[0].attrs.href,other)
   assert.equal(marks('跨站')[0].attrs.href,foreign)
   await editor.locator('a[href="'+anchor+'"]').click({modifiers:['Control']})

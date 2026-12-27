@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type C
 import { EditorContent, useEditor, useEditorState, type Editor as TiptapEditor } from '@tiptap/react'
 import { Fragment, type Node as PMNode } from '@tiptap/pm/model'
 import { uuid } from './data'
+import { sourceBlockId } from './links'
 import { blockEdit, type BlockEdit } from './editor/changes'
 import { closeHistory } from '@tiptap/pm/history'
 import { TextSelection } from '@tiptap/pm/state'
@@ -94,6 +95,7 @@ function Editor(props: Props) {
   const composing = useRef(false)
   const gutterFrame = useRef(0)
   const readOnly = !!props.readOnly
+  const linkSource = { pageId: props.pageId, origin: location.origin }
   const actions = useRef<{
     update:(view:EditorView)=>void, key:(e:KeyboardEvent, v:EditorView)=>boolean,
     fileDrop:(files:File[], pos:number)=>void, pasteFiles:(files:PasteFile[])=>void,
@@ -533,9 +535,7 @@ function Editor(props: Props) {
       void copyBlockLink(blockMenu.id)
     } else if (action==='copy' || action==='delete') {
       const tr = closeHistory(editor.state.tr)
-      if (action==='copy') tr.insert(pos+node.nodeSize, duplicateFragment(Fragment.from(node), {
-        pageId: props.pageId, origin: location.origin,
-      }))
+      if (action==='copy') tr.insert(pos+node.nodeSize, duplicateFragment(Fragment.from(node), linkSource))
       else tr.deleteRange(pos, pos+node.nodeSize)
       editor.view.dispatch(tr)
       editor.view.dispatch(closeHistory(editor.state.tr))
@@ -589,8 +589,9 @@ function Editor(props: Props) {
           if (!(e.target instanceof Element)) return
           const a=e.target.closest<HTMLAnchorElement>('a[href]')
           if (!a || !readOnly && !e.ctrlKey && !e.metaKey) return
-          if (a.origin===location.origin && a.pathname===location.pathname && a.hash.startsWith('#b-')) {
-            e.preventDefault(); jumpTo(a.hash.slice(3),true)
+          const target = sourceBlockId(a.getAttribute('href') || '', linkSource)
+          if (target) {
+            e.preventDefault(); jumpTo(target,true)
           }
         }}><EditorContent editor={editor}/></div>
       </div>
