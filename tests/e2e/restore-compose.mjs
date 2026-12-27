@@ -18,14 +18,17 @@ const image = process.env.THINKFLOW_IMAGE
 function compose(project, args, input) {
   return runCompose(join(dir, project), project, args, input)
 }
+function sql(project, query) {
+  return compose(project, ['exec','-T','postgres',...psqlArgs(project),'-c',query])
+}
 function checkPostgres(project) {
-  const version = compose(project, ['exec','-T','postgres',...psqlArgs(project),'-c','SHOW server_version_num'])
+  const version = sql(project, 'SHOW server_version_num')
   assert.equal(version, '180007', '恢复演练需使用 PostgreSQL 18.7')
 }
-async function login(project) {
+async function login(project, username = 'writer') {
   const origin = 'http://' + compose(project, ['port','app','8080'])
   const response = await fetch(origin + '/api/login', {
-    method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({username:'writer',password})
+    method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({username,password})
   })
   assert.equal(response.status, 200, await response.text())
   const cookie = response.headers.getSetCookie()[0].split(';')[0]
@@ -43,6 +46,16 @@ async function login(project) {
   }
 }
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
+
+function historyInventory(project) {
+  // Include both accounts and trashed pages. Keep IDs and document contents out of assertion logs.
+  return sha(sql(project, `
+    SET TIME ZONE 'UTC';
+    SELECT id, username, retention_enabled, retention_full_hours, retention_hourly_days, retention_next_run
+      FROM users ORDER BY id;
+    SELECT p.owner_id, p.head_version, to_jsonb(v)
+      FROM page_versions v JOIN pages p ON p.id=v.page_id ORDER BY v.page_id, v.version`))
+}
 
 try {
   for (const project of [source, target]) {
@@ -75,7 +88,30 @@ try {
   const originalAccount = await api('/me')
   const first = await api('/pages/'+page.id+'/history/1')
   const head = await api('/pages/'+page.id)
-  const backupId = compose(source, ['exec','-T','app','thinkflow','backup'])
+  sql(source, `INSERT INTO users(username,password_hash)
+    SELECT 'archivist',password_hash FROM users WHERE username='writer'`)
+  const archivist = await login(source, 'archivist')
+  const sample = await archivist('/pages','POST',{title:'历史清理样本'})
+  const route = '/pages/' + sample.id
+  for (let version = 2; version <= 4; version++) {
+    await archivist(route+'/content','PUT',{
+      baseVersion:version-1, baseInstanceId:sample.instanceId, key:randomUUID(),
+      doc:{type:'doc',content:[{type:'paragraph',content:[{type:'text',text:'修订 '+version}]}]},
+    })
+  }
+  await archivist(route+'/history/1','PATCH',{pinned:true})
+  const duePolicy = {enabled:true, fullHours:12, hourlyDays:7}
+  await archivist('/retention','PUT',duePolicy)
+  // Stop the minute worker before aging v1–v3 into one UTC hour and making the policy due.
+  compose(source, ['stop','app'])
+  sql(source, `
+    SET TIME ZONE 'UTC';
+    UPDATE page_versions v SET created_at=date_trunc('hour',now())-interval '18 hours'+v.version*interval '1 minute'
+      FROM pages p JOIN users u ON u.id=p.owner_id
+      WHERE v.page_id=p.id AND u.username='archivist' AND v.version<=3;
+    UPDATE users SET retention_next_run=now()-interval '1 hour' WHERE username='archivist'`)
+  const inventory = historyInventory(source)
+  const backupId = compose(source, ['run','--rm','--no-deps','--pull','never','-T','app','thinkflow','backup'])
   assert.match(backupId,/^[0-9TZa-f-]+$/)
   if (!image) {
     for (const service of ['app', 'collaboration', 'postgres']) {
@@ -86,6 +122,10 @@ try {
   checkPostgres(target)
   compose(target,['run','--rm','--no-deps','--pull','never','-v',source+'_backups:/backups:ro',
     'app','thinkflow','restore',backupId])
+  assert.equal(historyInventory(target), inventory, '启动前账号保留策略、到期时间或版本清单不一致')
+  assert.equal(sql(target, `UPDATE users SET retention_next_run=now()+interval '1 day'
+    WHERE username='archivist' AND retention_enabled AND retention_next_run<=now() RETURNING 1`),
+    '1', '应仅在恢复副本暂缓已到期的自动清理')
   compose(target,['up','-d','--wait','--no-build','--pull','never'])
   const restored = await login(target)
   assert.deepEqual(await restored('/setup'), {required:false})
@@ -121,6 +161,15 @@ try {
       return y >= 0 && y < innerHeight
     },heading.id,{timeout:12000})
   } finally { await browser.close() }
+  const recovered = await login(target, 'archivist')
+  assert.deepEqual(await recovered('/retention'), duePolicy)
+  const versions = async () => (await recovered(route+'/history')).map(v => [v.version,v.pinned])
+  assert.deepEqual(await versions(), [[4,false],[3,false],[2,false],[1,true]])
+  assert.equal((await recovered('/retention/preview','POST',{})).count, 1)
+  assert.equal((await recovered('/retention/run','POST',{...duePolicy,confirm:true})).count, 1)
+  assert.deepEqual(await versions(), [[4,false],[3,false],[1,true]], '应保留当前版本、小时末版与重要版本')
+  assert.deepEqual(await restored('/pages/'+page.id+'/history'), originalHistory)
+  console.log('通过：启动前核对保留策略和版本清单，暂缓到期清理，恢复验证后单独清理仅移除 v2。')
   console.log('通过：空卷恢复后可登录，正文、历史版本、重要标记、保留策略、回收站、原锚点浏览器跳转、三类中文搜索和 30 张图片哈希一致。')
 } finally {
   try {
