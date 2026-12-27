@@ -28,14 +28,15 @@ type editorMark struct {
 	Attrs M      `json:"attrs,omitempty"`
 }
 type indexedBlock struct {
-	Image       string   `json:"image,omitempty"`
-	TaskState   string   `json:"taskState,omitempty"`
-	TaskDate    string   `json:"taskDate,omitempty"`
-	Checked     bool     `json:"checked"`
-	LinkedPages []string `json:"linkedPages,omitempty"`
-	ID          string   `json:"id"`
-	Type        string   `json:"type"`
-	Body        string   `json:"body"`
+	Image        string   `json:"image,omitempty"`
+	TaskState    string   `json:"taskState,omitempty"`
+	TaskDate     string   `json:"taskDate,omitempty"`
+	Checked      bool     `json:"checked"`
+	LinkedPages  []string `json:"linkedPages,omitempty"`
+	LinkedBlocks []string `json:"linkedBlocks,omitempty"`
+	ID           string   `json:"id"`
+	Type         string   `json:"type"`
+	Body         string   `json:"body"`
 }
 
 // Ordinals include nested blocks, not just the direct children of the editor.
@@ -175,7 +176,7 @@ func (v *docInspector) visit(n *editorNode, parent string, depth int) error {
 	pos := len(v.blocks)
 	v.blocks = append(v.blocks, indexedBlock{ID: id, Type: n.Type})
 	var body strings.Builder
-	var links []string
+	var links, blockLinks []string
 	for i := range n.Content {
 		child := &n.Content[i]
 		if err := v.visit(child, n.Type, depth+1); err != nil {
@@ -186,8 +187,12 @@ func (v *docInspector) visit(n *editorNode, parent string, depth int) error {
 		for _, mark := range child.Marks {
 			href, _ := mark.Attrs["href"].(string)
 			if mark.Type == "link" && strings.HasPrefix(href, "/p/") {
-				page, _, _ := strings.Cut(href[3:], "#b-")
-				links = append(links, strings.ToLower(page))
+				href = strings.ToLower(href)
+				page, _, fragment := strings.Cut(href[3:], "#b-")
+				links = append(links, page)
+				if fragment {
+					blockLinks = append(blockLinks, href)
+				}
 			}
 		}
 		switch child.Type {
@@ -212,6 +217,8 @@ func (v *docInspector) visit(n *editorNode, parent string, depth int) error {
 	}
 	slices.Sort(links)
 	v.blocks[pos].LinkedPages = slices.Compact(links)
+	slices.Sort(blockLinks)
+	v.blocks[pos].LinkedBlocks = slices.Compact(blockLinks)
 	v.blocks[pos].Body = body.String()
 	if n.Type == "taskItem" {
 		if err := v.inspectTask(pos, n.Attrs); err != nil {
@@ -370,19 +377,20 @@ func indexDocument(ctx context.Context, tx pgx.Tx, id, owner string, doc documen
 	_, err := tx.Exec(ctx, `WITH input AS (
         SELECT (value->>'id')::uuid AS id,COALESCE((value->>'ordinal')::int,ord::int) AS ordinal,value->>'type' AS type,value->>'body' AS body,
                ARRAY(SELECT jsonb_array_elements_text(value->'linkedPages'))::uuid[] AS links,
+               ARRAY(SELECT jsonb_array_elements_text(value->'linkedBlocks')) AS block_links,
                COALESCE((value->>'checked')::boolean,false) AS checked,
                COALESCE(value->>'taskState','') AS task_state,COALESCE(value->>'taskDate','') AS task_date,
                (value->>'image')::uuid AS image_asset
         FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS b(value,ord)
       ), changed AS (
-        UPDATE blocks b SET ordinal=i.ordinal,type=i.type,body=i.body,linked_pages=i.links,task_done=i.checked,
+        UPDATE blocks b SET ordinal=i.ordinal,type=i.type,body=i.body,linked_pages=i.links,linked_blocks=i.block_links,task_done=i.checked,
           task_state=i.task_state,task_date=i.task_date,image_asset=i.image_asset FROM input i
         WHERE b.id=i.id AND b.page_id=$1
-          AND (b.ordinal,b.type,b.body,b.linked_pages,b.task_done,b.task_state,b.task_date,b.image_asset)
-            IS DISTINCT FROM (i.ordinal,i.type,i.body,i.links,i.checked,i.task_state,i.task_date,i.image_asset)
+          AND (b.ordinal,b.type,b.body,b.linked_pages,b.linked_blocks,b.task_done,b.task_state,b.task_date,b.image_asset)
+            IS DISTINCT FROM (i.ordinal,i.type,i.body,i.links,i.block_links,i.checked,i.task_state,i.task_date,i.image_asset)
       )
-      INSERT INTO blocks(id,page_id,ordinal,type,body,linked_pages,task_done,task_state,task_date,image_asset)
-      SELECT i.id,$1,i.ordinal,i.type,i.body,i.links,i.checked,i.task_state,i.task_date,i.image_asset FROM input i
+      INSERT INTO blocks(id,page_id,ordinal,type,body,linked_pages,linked_blocks,task_done,task_state,task_date,image_asset)
+      SELECT i.id,$1,i.ordinal,i.type,i.body,i.links,i.block_links,i.checked,i.task_state,i.task_date,i.image_asset FROM input i
       WHERE NOT EXISTS (SELECT 1 FROM blocks b WHERE b.page_id=$1 AND b.id=i.id)`, id, input)
 	var dbErr *pgconn.PgError
 	if errors.As(err, &dbErr) && dbErr.Code == "23505" {

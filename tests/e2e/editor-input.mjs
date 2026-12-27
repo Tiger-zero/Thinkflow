@@ -98,12 +98,19 @@ try {
   assert.equal(saves.length, 0)
   console.log('PASS 中文输入法预编辑不触发斜杠菜单，200 行表格输入仅记录单元格中的段落')
   await page.reload()
+  // Chromium 156 may reset navigator.onLine on navigation even though the
+  // network remains disconnected. Keep the renderer and transport in sync
+  // so the app receives a real online transition after the offline checks.
+  const network = {latency:0, downloadThroughput:-1, uploadThroughput:-1}
+  await ime.send('Network.overrideNetworkState',{...network,offline:true})
   await target.waitFor()
   assert.equal(await target.textContent(), expected)
   assert.equal(await page.locator('.tiptap > p').first().textContent(), '中文')
   await status('草稿已存本机')
+  assert.equal(await page.evaluate(()=>navigator.onLine),false)
   offline = false
   await page.context().setOffline(false)
+  await ime.send('Network.overrideNetworkState',{...network,offline:false})
   await status('已保存到服务器')
   assert.equal(saves.length, 1)
   assert.equal(saves[0].baseInstanceId, initial.instanceId)

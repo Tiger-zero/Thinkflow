@@ -30,7 +30,10 @@ func recordAction(ctx context.Context, tx pgx.Tx, owner, key, hash, id string) e
 	return err
 }
 
-const publiclyAccessible = "COALESCE(p.share_instance_id=" + instanceField + " AND p.share_token_hash IS NOT NULL,false)"
+// The private-library filter and capture must follow both independent grants.
+// capture serializes with named grants on the owner and link rotation on the page.
+const hasPageAudience = `(COALESCE(p.share_instance_id=` + instanceField + ` AND p.share_token_hash IS NOT NULL,false)
+  OR EXISTS (SELECT FROM active_page_shares g WHERE g.page_id=p.id))`
 
 func (a *App) captureTargets(w http.ResponseWriter, r *http.Request) error {
 	type target struct {
@@ -39,7 +42,7 @@ func (a *App) captureTargets(w http.ResponseWriter, r *http.Request) error {
 		Date   string `json:"date"`
 		Shared bool   `json:"shared"`
 	}
-	rows, err := a.db.Query(r.Context(), "SELECT p.id,p.title,COALESCE(to_char(p.daily_date,'YYYY-MM-DD'),''),"+publiclyAccessible+
+	rows, err := a.db.Query(r.Context(), "SELECT p.id,p.title,COALESCE(to_char(p.daily_date,'YYYY-MM-DD'),''),"+hasPageAudience+
 		" FROM pages p WHERE p.owner_id=$1 AND p.deleted_at IS NULL ORDER BY updated_at DESC", ownerID(r))
 	if err != nil {
 		return err
@@ -94,7 +97,7 @@ func (a *App) capture(w http.ResponseWriter, r *http.Request) error {
 		var version int
 		var shared bool
 		var instance string
-		if err := tx.QueryRow(ctx, `SELECT p.title,p.head_version,`+publiclyAccessible+","+instanceField+` FROM pages p
+		if err := tx.QueryRow(ctx, `SELECT p.title,p.head_version,`+hasPageAudience+","+instanceField+` FROM pages p
             WHERE p.id=$1 AND p.owner_id=$2 AND p.deleted_at IS NULL FOR UPDATE`, input.Page, owner).Scan(&title, &version, &shared, &instance); err != nil {
 			return pageError(err)
 		}

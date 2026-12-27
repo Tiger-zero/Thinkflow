@@ -1,26 +1,13 @@
-import { memo, useCallback, useEffect, useId, useState } from 'react'
+import { memo, useEffect, useId, useState } from 'react'
 import type { Editor } from '@tiptap/core'
 import type { Node } from '@tiptap/pm/model'
+import { useProtectionPreference } from '../reading'
 
 // A personal guard against accidental edits. Share permissions live on the
 // server and are deliberately unaffected by this per-browser preference.
 export function useEditProtection(userId: string, pageId: string, readOnly?: boolean) {
-  const key = 'thinkflow-protection:' + userId + '/' + pageId
-  const [locked, setLocked] = useState(() => {
-    try { return localStorage.getItem(key) === '1' } catch { return false }
-  })
-  const toggle = useCallback(() => {
-    if (readOnly) return
-    setLocked(!locked)
-    try {
-      if (locked) localStorage.removeItem(key)
-      else localStorage.setItem(key, '1')
-    } catch { /* Remain protected in this tab if storage is unavailable. */ }
-  }, [key, locked, readOnly])
+  const {locked, toggle} = useProtectionPreference(userId, pageId, readOnly)
   useEffect(() => {
-    const sync = (e: StorageEvent) => {
-      if (e.key === key) setLocked(e.newValue === '1')
-    }
     const shortcut = (e: KeyboardEvent) => {
       if (readOnly || e.defaultPrevented || e.isComposing || e.repeat || e.altKey ||
         !(e.metaKey || e.ctrlKey) || !e.shiftKey || e.code !== 'KeyC') return
@@ -29,13 +16,11 @@ export function useEditProtection(userId: string, pageId: string, readOnly?: boo
       e.preventDefault()
       toggle()
     }
-    window.addEventListener('storage', sync)
     window.addEventListener('keydown', shortcut)
     return () => {
-      window.removeEventListener('storage', sync)
       window.removeEventListener('keydown', shortcut)
     }
-  }, [key, readOnly, toggle])
+  }, [readOnly, toggle])
   return {locked, toggle}
 }
 

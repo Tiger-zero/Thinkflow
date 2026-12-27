@@ -41,7 +41,8 @@ async function login(project, username = 'writer') {
     }
     const response = await fetch(origin + '/api' + route, {method,headers,body})
     if (!response.ok) throw new Error(`${method} ${route}: ${response.status} ${await response.text()}`)
-    if (response.headers.get('content-type').includes('json')) return response.json()
+    if (response.status===204) return
+    if (response.headers.get('content-type')?.includes('json')) return response.json()
     return Buffer.from(await response.arrayBuffer())
   }
 }
@@ -52,7 +53,7 @@ function historyInventory(project) {
   return sha(sql(project, `
     SET TIME ZONE 'UTC';
     SELECT id, username, retention_enabled, retention_full_hours, retention_hourly_days, retention_next_run
-      FROM users ORDER BY id;
+      FROM users WHERE NOT is_reader ORDER BY id;
     SELECT p.owner_id, p.head_version, to_jsonb(v)
       FROM page_versions v JOIN pages p ON p.id=v.page_id ORDER BY v.page_id, v.version`))
 }
@@ -81,6 +82,15 @@ try {
   const link = doc.content.find(n=>n.type==='paragraph')
   link.content[0].marks = [{type:'link',attrs:{href:bookmark}}]
   await api('/pages/'+page.id+'/content','PUT',{baseVersion:1,baseInstanceId:page.instanceId,key:randomUUID(),doc})
+  const sourceBlock = randomUUID()
+  const note = await api('/pages','POST',{title:'维护记录',doc:{type:'doc',content:[
+    {type:'paragraph',attrs:{id:sourceBlock},content:[{type:'text',text:'查看手册',marks:link.content[0].marks}]},
+  ]}})
+  const backlinks = '/pages/'+page.id+'/backlinks?blockId='+heading.id
+  const originalLinks = await api(backlinks)
+  assert.deepEqual(originalLinks,{more:false,hits:[{
+    pageId:note.id,blockId:sourceBlock,title:'维护记录',text:'查看手册',
+  }]})
   await api('/pages/'+removed.id,'DELETE')
   await api('/pages/'+page.id+'/history/1','PATCH',{pinned:true})
   const policy = await api('/retention','PUT',{enabled:false, fullHours:48, hourlyDays:60})
@@ -88,6 +98,23 @@ try {
   const originalAccount = await api('/me')
   const first = await api('/pages/'+page.id+'/history/1')
   const head = await api('/pages/'+page.id)
+  const account = await api('/page-settings')
+  const scope = {baseInstanceId:account.instanceId,baseUserId:account.userId}
+  await api('/pages/'+note.id,'PATCH',{...scope,isTemplate:true})
+  const calendar = await api('/timezone','PUT',{...scope,timeZone:'America/New_York'})
+  const today = {...scope,date:calendar.date,timeZone:calendar.timeZone,doc:{type:'doc',content:[{type:'paragraph'}]}}
+  const dailyPage = await api('/pages/today','POST',today)
+  await api('/sharing','PUT',{...scope,enabled:true})
+  const credentials = await api('/sharing/readers','POST',{...scope,username:'manual-reader'})
+  const grant = {username:credentials.username,hours:24}
+  const share = await api('/pages/'+page.id+'/shares','POST',{...scope,...grant})
+  const readerLogin = (project, data) => fetch('http://'+compose(project,['port','app','8080'])+'/api/login',{
+    method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)
+  })
+  const session = await readerLogin(source,credentials)
+  assert.equal(session.status,200)
+  const cookieOf = res => res.headers.getSetCookie()[0].split(';')[0]
+  const oldCookie = cookieOf(session)
   sql(source, `INSERT INTO users(username,password_hash)
     SELECT 'archivist',password_hash FROM users WHERE username='writer'`)
   const archivist = await login(source, 'archivist')
@@ -135,6 +162,18 @@ try {
   assert.deepEqual(await restored('/me'), {...originalAccount,instanceId:snapshot.instanceId})
   assert.notEqual(snapshot.instanceId, head.instanceId)
   assert.deepEqual(snapshot, { ...head, instanceId: snapshot.instanceId })
+  const settings = await restored('/page-settings')
+  assert.equal(settings.instanceId,snapshot.instanceId)
+  assert.equal(settings.timeZone,calendar.timeZone)
+  assert.equal((await restored('/pages/'+note.id)).isTemplate,true)
+  assert.equal((await restored('/pages/'+dailyPage.id)).dailyDate,calendar.date)
+  if (settings.date === calendar.date) {
+    const existing = await restored('/pages/today','POST',{...today,baseInstanceId:settings.instanceId})
+    assert.equal(existing.id,dailyPage.id)
+  }
+  assert.deepEqual(await restored(backlinks),originalLinks)
+  compose(target,['exec','-T','app','thinkflow','reindex'])
+  assert.deepEqual(await restored(backlinks),originalLinks)
   assert.deepEqual(await restored('/pages/'+page.id+'/history'), originalHistory)
   assert.deepEqual(await restored('/pages/'+page.id+'/history/1'), first)
   assert((await restored('/pages')).find(p => p.id === removed.id).deletedAt)
@@ -146,6 +185,24 @@ try {
   await restored('/pages/'+removed.id+'/restore','POST')
   assert.equal((await restored('/pages/'+removed.id)).title,'旧手册')
   const origin = 'http://' + compose(target,['port','app','8080'])
+  const status = await restored('/sharing?pageId='+page.id)
+  assert.equal(status.enabled,false)
+  assert.equal(status.activeCount,0)
+  const oldURL=origin+'/api/shared/'+share.id
+  const imageURL=oldURL+'/assets/'+manual.images[0].assetId
+  for(const url of [oldURL,imageURL]) {
+    assert.equal((await fetch(url,{headers:{cookie:oldCookie}})).status,401)
+  }
+  const nextScope={...scope,baseInstanceId:snapshot.instanceId}
+  await restored('/sharing','PUT',{...nextScope,enabled:true})
+  const nextCredentials=await restored('/sharing/readers','POST',{...nextScope,username:grant.username})
+  const nextShare=await restored('/pages/'+page.id+'/shares','POST',{...nextScope,...grant})
+  assert.notEqual(nextShare.id,share.id)
+  assert.equal((await readerLogin(target,credentials)).status,401)
+  const headers={cookie:cookieOf(await readerLogin(target,nextCredentials))}
+  for(const url of [oldURL,imageURL]) assert.equal((await fetch(url,{headers})).status,404)
+  assert.equal((await fetch(origin+'/api/shared/'+nextShare.id,{headers})).status,200)
+  console.log('PASS 空卷恢复后默认关闭分享，原读者密码、会话、链接和附件地址失效，同名新读者仅能打开新授权')
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH || '/usr/bin/chromium',
     args:['--no-sandbox','--disable-dev-shm-usage']})
   try {

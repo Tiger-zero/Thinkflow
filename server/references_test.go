@@ -14,7 +14,12 @@ func TestReferenceIndex(t *testing.T) {
 	a := testApp(t)
 	c, other := newPagesClient(t, a), newPagesClient(t, a)
 	root := c.create(t, "根页", nil)
-	target := c.create(t, "会议记录", root)
+	block, second := uuid.NewString(), uuid.NewString()
+	target := parsePageResult[pageSnapshot](t, c.call(t, "POST", "pages", M{
+		"title": "会议记录", "parentId": root, "doc": M{"type": "doc", "content": []M{
+			{"type": "paragraph", "attrs": M{"id": block}}, {"type": "paragraph", "attrs": M{"id": second}},
+		}},
+	}, 201)).ID
 	foreign := other.create(t, "其他用户", nil)
 	id := uuid.NewString()
 	link := func(href string) M {
@@ -22,7 +27,8 @@ func TestReferenceIndex(t *testing.T) {
 	}
 	body := M{"title": "周报", "doc": M{"type": "doc", "content": []M{
 		{"type": "blockquote", "content": []M{{"type": "paragraph", "attrs": M{"id": id}, "content": []M{
-			link("/p/" + target), link("/p/" + strings.ToUpper(target) + "#b-" + uuid.NewString()), link("/p/" + foreign),
+			link("/p/" + target), link("/p/" + strings.ToUpper(target) + "#b-" + strings.ToUpper(block)),
+			link("/p/" + target + "#b-" + block), link("/p/" + foreign + "#b-" + second),
 		}}}},
 	}}}
 	source := parsePageResult[pageSnapshot](t, c.call(t, "POST", "pages", body, 201))
@@ -33,12 +39,15 @@ func TestReferenceIndex(t *testing.T) {
 	path := "pages/" + target + "/backlinks"
 	check := func(n int) {
 		t.Helper()
-		result := parsePageResult[struct{ Hits []searchHit }](t, c.call(t, "GET", path, nil, 200))
-		if len(result.Hits) != n || n > 0 && (result.Hits[0].PageID != source.ID || *result.Hits[0].BlockID != id) {
-			t.Fatalf("wanted %d backlink(s) to nested paragraph, got %+v", n, result.Hits)
+		for suffix, want := range map[string]int{"": n, "?blockId=" + block: n, "?blockId=" + second: 0, "?blockId=" + id: 0} {
+			result := parsePageResult[struct{ Hits []searchHit }](t, c.call(t, "GET", path+suffix, nil, 200))
+			if len(result.Hits) != want || want > 0 && (result.Hits[0].PageID != source.ID || *result.Hits[0].BlockID != id) {
+				t.Fatalf("%s wanted %d backlink(s) to nested paragraph, got %+v", suffix, want, result.Hits)
+			}
 		}
 	}
 	check(1)
+	c.call(t, "GET", path+"?blockId=bad", nil, 400)
 	other.call(t, "GET", "pages/"+target+"/graph", nil, 404)
 	if hit := other.call(t, "GET", path, nil, 200); strings.Contains(string(hit), source.ID) {
 		t.Fatal("foreign source disclosed")
@@ -64,8 +73,8 @@ func TestReferenceIndex(t *testing.T) {
 	verifyGraph("links=0", 2, root)
 	verifyGraph("tree=0", 2, source.ID)
 	// Simulate a database upgrade, then check the normal reindex path too.
-	if _, err := a.db.Exec(t.Context(), `ALTER TABLE blocks DROP COLUMN linked_pages;
-		DELETE FROM schema_migrations WHERE name='006_references.sql'`); err != nil {
+	if _, err := a.db.Exec(t.Context(), `ALTER TABLE blocks DROP COLUMN linked_pages, DROP COLUMN linked_blocks;
+		DELETE FROM schema_migrations WHERE name IN ('006_references.sql','022_block_links.sql')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.migrate(t.Context()); err != nil {

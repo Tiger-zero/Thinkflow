@@ -108,6 +108,15 @@ try {
   }
   await details.getByText('43 字 · 7 个块').waitFor()
   console.log('PASS 斜杠命令以本地跨日后的日期、时间和星期填入正文，字数不计空格')
+  const before=await paragraphs.count()
+  await paragraphs.nth(4).click()
+  await page.keyboard.type('/11x2')
+  await page.keyboard.press('Enter')
+  assert.equal(await paragraphs.count(),before)
+  assert.equal(await paragraphs.nth(4).textContent(),'/11x2')
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Shift+Home')
+  await page.keyboard.press('Backspace')
   for (const [command, cols, rows] of [['/5x2',5,2], ['/2*3',2,3]]) {
     await run(paragraphs.nth(4), command)
     const table = body.locator('table').last()

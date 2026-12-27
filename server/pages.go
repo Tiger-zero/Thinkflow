@@ -23,6 +23,9 @@ func (a *App) registerPages(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/pages", a.handle(a.createPage))
 	mux.HandleFunc("POST /api/pages/from-template", a.handle(a.createFromTemplate))
 	mux.HandleFunc("POST /api/pages/today", a.handle(a.todayPage))
+	mux.HandleFunc("POST /api/today", a.handle(a.todayPage))
+	mux.HandleFunc("GET /api/page-settings", a.handle(a.pageSettings))
+	mux.HandleFunc("PUT /api/timezone", a.handle(a.pageSettings))
 	mux.HandleFunc("GET /api/daily-settings", a.handle(a.dailySettings))
 	mux.HandleFunc("PUT /api/daily-settings", a.handle(a.dailySettings))
 	a.registerTasks(mux)
@@ -42,17 +45,19 @@ func (a *App) registerPages(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/pages/{id}/graph", a.handle(a.pageGraph))
 }
 
-const pageFields = "p.id,p.title,p.parent_id,p.deleted_at,p.position,p.head_version"
+const pageFields = "p.id,p.title,p.parent_id,p.deleted_at,p.position,p.head_version,p.is_template,COALESCE(to_char(p.daily_date,'YYYY-MM-DD'),'')"
 const instanceField = "(SELECT instance_id FROM backup_settings)"
 const defaultDoc = `{"type":"doc","content":[{"type":"paragraph"}]}`
 
 type pageMeta struct {
-	ID        string     `json:"id"`
-	Title     string     `json:"title"`
-	ParentID  *string    `json:"parentId"`
-	DeletedAt *time.Time `json:"deletedAt"`
-	Position  int64      `json:"position"`
-	Version   int        `json:"version"`
+	ID         string     `json:"id"`
+	Title      string     `json:"title"`
+	ParentID   *string    `json:"parentId"`
+	DeletedAt  *time.Time `json:"deletedAt"`
+	Position   int64      `json:"position"`
+	Version    int        `json:"version"`
+	IsTemplate bool       `json:"isTemplate"`
+	DailyDate  string     `json:"dailyDate,omitempty"`
 }
 type pageSnapshot struct {
 	pageMeta
@@ -60,6 +65,7 @@ type pageSnapshot struct {
 	Doc        json.RawMessage `json:"doc"`
 	Outline    []outlineItem   `json:"outline"`
 	Live       bool            `json:"live"`
+	Revision   string          `json:"revision,omitempty"`
 }
 
 func (a *App) listPages(w http.ResponseWriter, r *http.Request) error {
@@ -82,13 +88,16 @@ func (a *App) getPage(w http.ResponseWriter, r *http.Request) error {
 	var page pageSnapshot
 	privateOnly := ""
 	if r.URL.Query().Has("private") {
-		privateOnly = " AND NOT " + publiclyAccessible
+		privateOnly = " AND NOT " + hasPageAudience
 	}
 	err := a.db.QueryRow(r.Context(), `SELECT `+pageFields+","+instanceField+`,COALESCE(d.pending,v.doc),`+editableShare+currentPage+`
         WHERE p.id=$1 AND p.owner_id=$2 AND p.deleted_at IS NULL`+privateOnly, r.PathValue("id"), ownerID(r)).
-		Scan(&page.ID, &page.Title, &page.ParentID, &page.DeletedAt, &page.Position, &page.Version, &page.InstanceID, &page.Doc, &page.Live)
+		Scan(&page.ID, &page.Title, &page.ParentID, &page.DeletedAt, &page.Position, &page.Version, &page.IsTemplate, &page.DailyDate, &page.InstanceID, &page.Doc, &page.Live)
 	if err != nil {
 		return pageError(err)
+	}
+	if r.Header.Get("X-Thinkflow-Preview") == "1" {
+		page.Revision = sessionDigest(string(page.Doc))
 	}
 	page.Live = page.Live && a.live != nil
 	page.Outline, err = pageOutline(page.Doc)
@@ -152,169 +161,6 @@ func nextPosition(ctx context.Context, tx pgx.Tx, owner string, parent *string) 
 	return pos, err
 }
 
-func (a *App) createPage(w http.ResponseWriter, r *http.Request) error {
-	var body struct {
-		Key      string          `json:"key"`
-		Title    string          `json:"title"`
-		ParentID *string         `json:"parentId"`
-		Doc      json.RawMessage `json:"doc"`
-	}
-	if err := decode(r, &body); err != nil {
-		return err
-	}
-	name, err := pageTitle(body.Title)
-	if err != nil {
-		return err
-	}
-	if body.Doc == nil {
-		body.Doc = json.RawMessage(defaultDoc)
-	}
-	return a.createPageFromDoc(w, r, pageMeta{Title: name, ParentID: body.ParentID}, nil, body.Doc, body.Key)
-}
-
-func (a *App) todayPage(w http.ResponseWriter, r *http.Request) error {
-	var body struct {
-		Date string          `json:"date"`
-		Doc  json.RawMessage `json:"doc"`
-	}
-	if err := decode(r, &body); err != nil {
-		return err
-	}
-	day, err := time.Parse(time.DateOnly, body.Date)
-	if err != nil || day.Year() == 0 {
-		return fail(400, "请提供 YYYY-MM-DD 格式的有效日期")
-	}
-	return a.createPageFromDoc(w, r, pageMeta{Title: body.Date}, &day, body.Doc, "")
-}
-
-func (a *App) createPageFromDoc(w http.ResponseWriter, r *http.Request, page pageMeta, day *time.Time, raw json.RawMessage, key string) error {
-	if key != "" && !validUUID(key) {
-		return fail(400, "创建请求键无效")
-	}
-	var fingerprint string
-	if key != "" {
-		payload, _ := json.Marshal([]any{page.Title, page.ParentID, raw})
-		fingerprint = sessionDigest("create:" + string(payload))
-	}
-	doc, err := inspectDocument(raw, true)
-	if err != nil {
-		return err
-	}
-	return a.commitCreation(w, r, pageCreation{pageMeta: page, key: key, fingerprint: fingerprint, doc: doc, day: day})
-}
-
-type pageCreation struct {
-	pageMeta
-	key, fingerprint     string
-	day                  *time.Time
-	doc                  document
-	sourceID, instanceID string // set together for server-side template copies
-}
-
-// Serialize against tree changes and other requests with the same key.
-// Resolve a template only for the first attempt, never for a replay.
-func (a *App) commitCreation(w http.ResponseWriter, r *http.Request, page pageCreation) error {
-	ctx, owner := r.Context(), ownerID(r)
-	status := http.StatusCreated
-	err := a.write(ctx, func(tx pgx.Tx) error {
-		if err := lockTree(ctx, tx, owner); err != nil {
-			return err
-		}
-		expected := r.Header.Values("X-Thinkflow-Workspace")
-		if page.sourceID != "" || len(expected) > 0 {
-			var instance string
-			if err := tx.QueryRow(ctx, "SELECT instance_id FROM backup_settings FOR SHARE").Scan(&instance); err != nil {
-				return err
-			}
-			if (page.sourceID != "" && page.instanceID != instance) ||
-				(len(expected) > 0 && (len(expected) != 1 || expected[0] != owner+"/"+instance)) {
-				return fail(http.StatusConflict, "账号或站点已改变，请在原工作区的目录中核实创建结果")
-			}
-		}
-		if page.key != "" {
-			id, err := previousAction(ctx, tx, owner, page.key, page.fingerprint)
-			if err != nil {
-				return err
-			}
-			if id != "" {
-				page.ID = id
-				status = http.StatusOK
-				return pageError(tx.QueryRow(ctx, "SELECT head_version,"+instanceField+" FROM pages WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL", id, owner).Scan(&page.Version, &page.instanceID))
-			}
-		}
-		if page.day != nil {
-			err := tx.QueryRow(ctx, "SELECT "+pageFields+" FROM pages p WHERE owner_id=$1 AND daily_date=$2", owner, page.day).
-				Scan(&page.ID, &page.Title, &page.ParentID, &page.DeletedAt, &page.Position, &page.Version)
-			if err == nil {
-				if page.DeletedAt != nil {
-					return fail(409, "今日速记已在回收站，请先恢复")
-				}
-				status = http.StatusOK
-				return nil
-			}
-			if !errors.Is(err, pgx.ErrNoRows) {
-				return err
-			}
-			page.ParentID, page.doc, err = dailyDefaults(ctx, tx, owner, page.doc)
-			if err != nil {
-				return err
-			}
-		}
-		return page.insert(ctx, tx, owner)
-	})
-	if err != nil {
-		return err
-	}
-	if page.day != nil {
-		return respond(w, status, page.pageMeta)
-	}
-	return respond(w, status, M{"id": page.ID, "instanceId": page.instanceID, "version": page.Version})
-}
-
-func (page *pageCreation) insert(ctx context.Context, tx pgx.Tx, owner string) error {
-	var raw json.RawMessage
-	if page.sourceID != "" {
-		// Turning the pilot off only blocks new operations. Committed receipts
-		// have already been resolved by commitCreation.
-		if !templateCopyEnabled() {
-			return fail(409, "服务端模板复制已停用，请先核实创建结果")
-		}
-		source, err := readTemplate(ctx, tx, owner, page.sourceID)
-		if err != nil {
-			return err
-		}
-		raw = source
-	}
-	if err := checkParent(ctx, tx, owner, "", page.ParentID); err != nil {
-		return err
-	}
-	if page.sourceID != "" {
-		doc, err := cloneTemplateDoc(raw, page.sourceID)
-		if err != nil {
-			return err
-		}
-		page.doc = doc
-	}
-	pos, err := nextPosition(ctx, tx, owner, page.ParentID)
-	if err != nil {
-		return err
-	}
-	page.Position = pos
-	err = tx.QueryRow(ctx, `INSERT INTO pages(owner_id,parent_id,position,title,daily_date)
-            VALUES($1,$2,$3,$4,$5) RETURNING id,head_version,`+instanceField, owner, page.ParentID, pos, page.Title, page.day).
-		Scan(&page.ID, &page.Version, &page.instanceID)
-	if err != nil {
-		return err
-	}
-	if err := insertVersion(ctx, tx, owner, page.ID, page.Version, page.doc, versionRequest{}); err != nil {
-		return err
-	}
-	if page.key != "" {
-		return recordAction(ctx, tx, owner, page.key, page.fingerprint, page.ID)
-	}
-	return nil
-}
-
 func reorderPage(ctx context.Context, tx pgx.Tx, owner, id string, parent *string, target int64) (int64, error) {
 	rows, err := tx.Query(ctx, `SELECT id FROM pages WHERE id<>$1 AND owner_id=$2
         AND parent_id IS NOT DISTINCT FROM $3::uuid AND deleted_at IS NULL ORDER BY position,id`, id, owner, parent)
@@ -334,9 +180,11 @@ func reorderPage(ctx context.Context, tx pgx.Tx, owner, id string, parent *strin
 
 func (a *App) updatePage(w http.ResponseWriter, r *http.Request) error {
 	var body struct {
-		Title    json.RawMessage `json:"title"`
-		ParentID json.RawMessage `json:"parentId"`
-		Position json.RawMessage `json:"position"`
+		requestScope
+		Title      json.RawMessage `json:"title"`
+		ParentID   json.RawMessage `json:"parentId"`
+		Position   json.RawMessage `json:"position"`
+		IsTemplate *bool           `json:"isTemplate"`
 	}
 	if err := decode(r, &body); err != nil {
 		return err
@@ -344,6 +192,9 @@ func (a *App) updatePage(w http.ResponseWriter, r *http.Request) error {
 	ctx, owner, id := r.Context(), ownerID(r), r.PathValue("id")
 	err := a.write(ctx, func(tx pgx.Tx) error {
 		if err := lockTree(ctx, tx, owner); err != nil {
+			return err
+		}
+		if err := body.verify(r, tx); err != nil {
 			return err
 		}
 		var title string
@@ -390,7 +241,7 @@ func (a *App) updatePage(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, "UPDATE pages SET title=$1,parent_id=$2,position=$3,updated_at=now() WHERE id=$4", title, parent, pos, id)
+		_, err = tx.Exec(ctx, "UPDATE pages SET title=$1,parent_id=$2,position=$3,updated_at=now(),is_template=COALESCE($5,is_template) WHERE id=$4", title, parent, pos, id, body.IsTemplate)
 		return err
 	})
 	if err != nil {
@@ -421,6 +272,9 @@ func (a *App) deletePage(w http.ResponseWriter, r *http.Request) error {
 		}
 		if len(deleted) == 0 {
 			return fail(404, "页面不存在")
+		}
+		if err := revokeShares(ctx, tx, owner, "trash", ""); err != nil {
+			return err
 		}
 		rooms, err = retireRooms(ctx, tx, deleted)
 		return err

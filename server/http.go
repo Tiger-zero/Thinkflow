@@ -92,7 +92,19 @@ func public(fn handler) http.HandlerFunc {
 		}
 	}
 }
+
+// All workspace endpoints are writer-only by default. Identity, logout and
+// individual share reads explicitly opt in to accepting a reader session.
 func (a *App) handle(fn handler) http.HandlerFunc {
+	return a.signedIn(func(w http.ResponseWriter, r *http.Request) error {
+		if actor(r).Reader {
+			return fail(403, "只读账号仅可查看授权页面")
+		}
+		return fn(w, r)
+	})
+}
+
+func (a *App) signedIn(fn handler) http.HandlerFunc {
 	return public(func(w http.ResponseWriter, r *http.Request) error {
 		user, err := a.authenticate(r)
 		if err != nil {
@@ -118,6 +130,7 @@ func (a *App) routes(web fs.FS) http.Handler {
 	a.registerAuth(api)
 	a.registerPages(api)
 	a.registerShares(api)
+	a.registerSharing(api)
 	a.registerLive(api)
 	a.registerAssets(api)
 	a.registerRetention(api)
@@ -145,7 +158,7 @@ func (a *App) routes(web fs.FS) http.Handler {
 			}
 			limit := int64(16 << 20)
 			switch r.URL.Path {
-			case "/api/setup", "/api/login":
+			case "/api/setup", "/api/login", "/api/sharing/readers":
 				limit = 8192
 			case "/api/live/internal":
 				limit = liveRequestLimit
@@ -164,12 +177,16 @@ func (a *App) routes(web fs.FS) http.Handler {
 				return
 			}
 			p := r.URL.Path
-			if p == "/share" {
+			named := strings.HasPrefix(p, "/s/") && validUUID(strings.TrimSuffix(p[3:], "/"))
+			if p == "/share" || named {
 				w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 				w.Header().Set("Referrer-Policy", "no-referrer")
 				w.Header().Set("X-Frame-Options", "DENY")
 			}
-			if p == "/" || p == "/index.html" || p == "/share" || strings.HasPrefix(p, "/p/") && validUUID(strings.TrimSuffix(p[3:], "/")) {
+			if named {
+				w.Header().Set("Cache-Control", "no-store")
+				r.URL.Path = "/"
+			} else if p == "/" || p == "/index.html" || p == "/share" || strings.HasPrefix(p, "/p/") && validUUID(strings.TrimSuffix(p[3:], "/")) {
 				w.Header().Set("Cache-Control", "no-cache")
 				r.URL.Path = "/"
 			} else if info, err := fs.Stat(web, strings.TrimPrefix(p, "/")); err != nil || !info.Mode().IsRegular() ||

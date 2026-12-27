@@ -1,6 +1,5 @@
-// Run against a production build with a disposable account. Creates two daily notes.
+// Run against a production build with a fresh disposable account. Creates two daily notes.
 import assert from 'node:assert/strict'
-import { randomInt } from 'node:crypto'
 import { chromium } from 'playwright-core'
 
 const { E2E_ORIGIN: baseURL, E2E_USER: username, E2E_PASSWORD: password } = process.env
@@ -18,10 +17,21 @@ const button = (root, name) => root.getByRole('button', { name, exact: true })
 const sidebar = tab => tab.locator('.ws-sidebar')
 const editor = tab => tab.locator('.ws-document .tiptap')
 const heading = (tab, title) => tab.locator('.ws-doc-heading').getByText(title, { exact: true })
-const start = Date.UTC(randomInt(2100, 9000), randomInt(12), randomInt(1, 27))
-const date = offset => new Date(start + offset * 86400000).toISOString().slice(0, 10)
-// Local midnight is still the previous day in UTC.
-const setDay = (tab, offset) => tab.clock.setFixedTime(new Date(date(offset) + 'T00:05:00+08:00'))
+const days = ['', '', '2200-04-05']
+let original
+const date = offset => days[offset]
+const zone = async value => {
+  const response = await context.request.put('/api/timezone', {
+    headers: {'X-Thinkflow-Workspace': original.userId + '/' + original.instanceId},
+    data: {timeZone:value},
+  })
+  assert.equal(response.status(), 200)
+  return (await response.json()).date
+}
+const setDay = async offset => {
+  // These two time zones are 26 hours apart and always have different dates.
+  days[offset] = await zone(offset ? 'Pacific/Kiritimati' : 'Etc/GMT+12')
+}
 async function today(tab, mobile = false) {
   if (mobile) await button(tab, '更多操作').click()
   const response = tab.waitForResponse(r => r.url().endsWith('/api/pages/today'))
@@ -36,9 +46,12 @@ async function opened(tab, title) {
 
 try {
   assert((await context.request.post('/api/login', { data: { username, password } })).ok())
+  original = await (await context.request.get('/api/page-settings')).json()
+  await setDay(0)
   const tabs = await Promise.all([context.newPage(), context.newPage()])
   await Promise.all(tabs.map(async tab => {
-    await setDay(tab, 0)
+    // While online, a wrong device clock cannot select a different date.
+    await tab.clock.setFixedTime(new Date('2199-01-01T00:05:00Z'))
     await tab.goto('/')
     await tab.locator('main').waitFor()
   }))
@@ -49,7 +62,7 @@ try {
   const [page, other] = tabs
   await other.close()
   assert.deepEqual(await editor(page).locator('h2').allTextContents(), ['今日重点', '待办清单', '今日回顾'])
-  console.log('PASS 两个标签页并发打开同一个本地日期页')
+  console.log('PASS 两个标签页按账号时区并发打开同一个日期页，忽略错误设备时间')
 
   const task = editor(page).getByRole('checkbox')
   const saved = page.waitForResponse(r => r.url().endsWith('/content') && r.request().method() === 'PUT')
@@ -63,13 +76,13 @@ try {
   await button(dialog, '确定').click()
   await heading(page, title).waitFor()
 
-  await setDay(page, 1)
+  await setDay(1)
   await page.setViewportSize({ width: 390, height: 844 })
   assert.equal((await today(page, true)).status(), 201)
   assert.notEqual(await opened(page, date(1)), url)
   assert.equal(await task.isChecked(), false)
   await page.setViewportSize(desktop)
-  await setDay(page, 0)
+  await setDay(0)
   assert.equal((await today(page)).status(), 200)
   assert.equal(await opened(page, title), url)
   assert(await task.isChecked())
@@ -93,13 +106,20 @@ try {
   assert(await task.isChecked())
   console.log('PASS 已回收的速记提示先恢复，恢复后仍打开原页')
 
-  await setDay(page, 2)
+  await button(sidebar(page),date(1)).click()
+  await opened(page, date(1))
+  await page.clock.setFixedTime(new Date(date(0) + 'T12:05:00Z'))
   const requests = []
   page.on('request', r => {
     if (r.method() === 'POST' && /\/api\/pages(\/today)?$/.test(r.url())) requests.push(r.url())
   })
   await context.setOffline(true)
   await page.getByText('离线模式 · 可继续编辑已访问的页面').waitFor()
+  await button(sidebar(page), '今日速记').click()
+  assert.equal(await opened(page,title), url)
+  assert(await task.isChecked())
+  console.log('PASS 离线可打开同一站点已缓存的当日速记，无写入')
+  await page.clock.setFixedTime(new Date(date(2) + 'T12:05:00Z'))
   await button(sidebar(page), '今日速记').click()
   await page.getByRole('alert').filter({ hasText: '今日速记需要联网' }).waitFor()
   assert.equal(await button(sidebar(page), date(2)).count(), 0)
@@ -113,5 +133,6 @@ try {
   assert.deepEqual(errors, [])
   console.log('PASS 离线提示联网，未发起新建请求或切换当前页')
 } finally {
+  if (original) await zone(original.timeZone).catch(() => {})
   await browser.close()
 }

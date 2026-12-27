@@ -3,20 +3,19 @@ import { Plugin, PluginKey, TextSelection, type EditorState } from '@tiptap/pm/s
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { api, HttpError, uuid } from '../data'
 import { editedTextPath } from './sections'
+import { parseReference } from '../links'
 import { isRemotePlainParagraph } from './remoteParagraph.js'
 import './embeds.css'
 
 const label='嵌入原文'
 const key=new PluginKey<DecorationSet>('private-excerpts')
-const id='([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
-const address=new RegExp('^/p/'+id+'#b-'+id+'$')
 type Excerpt={title:string,text:string,updatedAt:string}
 
 export function embedLink(state:EditorState,href:string,page:string) {
   const {tr,schema,selection}=state
-  const target=address.exec(href)
+  const target=parseReference(href,page)
   const {$from}=selection
-  if (!target || target[1]===page || !selection.empty || $from.depth!==1 ||
+  if (!target?.blockId || target.pageId===page || !selection.empty || $from.depth!==1 ||
       $from.parent.type.name!=='paragraph' || $from.pos!==$from.end()) return
   const marker=schema.text(label,[schema.mark('link',{href})])
   const next=schema.node('paragraph',{id:uuid()})
@@ -29,7 +28,7 @@ export function embedLink(state:EditorState,href:string,page:string) {
 function marker(block:Node) {
   if (block.type.name!=='paragraph' || block.childCount!==1 || block.firstChild?.text!==label) return
   const link=block.firstChild.marks.find(m=>m.type.name==='link')
-  return link && address.exec(link.attrs.href)
+  return link && parseReference(link.attrs.href,'')
 }
 
 // Registered on the owner's editing surface only. The private response is
@@ -91,9 +90,10 @@ export function excerptPlugin(page:string,open:(page:string,block:string)=>void)
     const marks:Decoration[]=[]
     doc.forEach((node,pos)=>{
       const match=marker(node)
-      if (!match || match[1]===page) return
-      marks.push(Decoration.widget(pos+node.nodeSize-1,()=>card(match[1],match[2]),{
-        key:'excerpt:'+node.attrs.id+':'+match[0],side:1,marks:[],
+      if (!match?.blockId || match.pageId===page) return
+      const {pageId,blockId}=match
+      marks.push(Decoration.widget(pos+node.nodeSize-1,()=>card(pageId,blockId),{
+        key:'excerpt:'+node.attrs.id+':'+pageId+':'+blockId,side:1,marks:[],
         stopEvent:()=>true,ignoreSelection:true,
         destroy:element=>observers.get(element as HTMLElement)?.disconnect(),
       }))

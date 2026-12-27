@@ -1,18 +1,22 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { getSchema } from '@tiptap/core'
 import { manuscriptExtensions } from './editor/schema'
-import { assetId, exportNotes, isId, safeLink, textOf, writeMarkdown, type DocNode } from './markdown'
+import { assetId, exportNotes, safeLink, textOf, writeMarkdown, type DocNode } from './markdown'
+import { isId, isWholeSourcePage, localAssetId, localHref, referenceHref, remapCopiedHref, sourceBlockId, type LinkSource } from './links'
 import { uuid } from './uuid.js'
+import { walkDocument } from './document'
+import type { Doc } from './data'
 
 export const MAX_PACKAGE = 128 * 1024 * 1024
 const MAX_DOC = 8 * 1024 * 1024
 const MAX_ASSETS = 500
+const pageLinkWarning = '图文包导入后，指向原页开头的链接会定位到新页首块。'
 const assetPath = /^assets\/[a-f0-9-]+\.(?:png|jpeg|webp|gif|avif|pdf|bin)$/i
 const extFor = (mime: string) => ({'image/png':'png','image/jpeg':'jpeg','image/webp':'webp','image/gif':'gif','image/avif':'avif','application/pdf':'pdf'} as Record<string,string>)[mime] || 'bin'
 const esc = (v: unknown) => String(v ?? '').replace(/[&<>"']/g, ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]!))
 type Entry = {id:string,name:string,mime:string,path:string,size:number,sha256:string}
 type Manifest = {format:'new-level-document',version:1,title:string,pageId?:string,origin?:string,documentSha256:string,assets:Entry[],externalLinks:string[],warnings:string[]}
-export type ImportPackage = {manifest:Manifest,doc:DocNode,files:Record<string, Uint8Array>}
+export type ImportPackage = {manifest:Manifest,doc:Doc,files:Record<string, Uint8Array>,manifestHash:string}
 function bytesView(a:Uint8Array) { return a.slice().buffer as ArrayBuffer }
 function requireDigest() {
   if (!crypto.subtle) throw Error('图文 ZIP 需要校验文件完整性。请通过 HTTPS 或 localhost 访问，或改用 Markdown。')
@@ -21,31 +25,53 @@ async function digest(a: Uint8Array) {
   const hash = await crypto.subtle.digest('SHA-256', bytesView(a))
   return Array.from(new Uint8Array(hash), v=>v.toString(16).padStart(2,'0')).join('')
 }
-function each(n: DocNode, visit: (n: DocNode)=>void) {
-  visit(n)
-  n.content?.forEach(c=>each(c,visit))
+function addAnchor(anchors: Map<string,string>, n: DocNode) {
+  const id=n.attrs?.id
+  if(isId(id)) anchors.set(id.toLowerCase(),id)
 }
-function ownLink(href: string, pageId?:string) {
-  if (!pageId) return href
-  if (href==='/p/'+pageId) return '#document'
-  if (href.startsWith('/p/'+pageId+'#b-')) return href.slice(href.indexOf('#'))
-  return href
+function packageHref(raw: string, source: LinkSource, ids: ReadonlyMap<string,string>) {
+  const safe=safeLink(raw)
+  if(!safe) return null
+  const local=localHref(safe,source.origin)
+  if(isWholeSourcePage(local,source.pageId)) return '#document'
+  return remapCopiedHref(local,ids,source)
 }
-function normalizeHref(raw: string, origin: string) {
-  try {
-    const u = new URL(raw)
-    if (u.origin === origin && /^\/(?:p\/|api\/assets\/)/.test(u.pathname)) return u.pathname+u.hash
-  } catch { /* Local paths and fragments use the stored spelling. */ }
-  return raw
+function markdownLinks(doc: DocNode, source: LinkSource, warnings: Set<string>, allBlocks?: Map<string,string>) {
+  // Both standalone and packaged Markdown only emit top-level anchors.
+  const anchors=new Map<string,string>()
+  for(const n of doc.content || []) addAnchor(anchors,n)
+  return (href:string)=>{
+    const safe=safeLink(href)
+    if(!safe) return null
+    const target=sourceBlockId(safe,source)?.toLowerCase()
+    if(!target) return safe
+    if(anchors.has(target)) return remapCopiedHref(safe,anchors,source)
+    // Only scan the whole document for standalone Markdown with non-top-level links.
+    if(!allBlocks) {
+      const ids=new Map<string,string>()
+      walkDocument(doc,n=>addAnchor(ids,n))
+      allBlocks=ids
+    }
+    if(!allBlocks.has(target)) {
+      warnings.add('文中有未找到目标的块定位链接，已保留原地址。')
+      return safe
+    }
+    let hrefInSource=safe
+    if(safe.startsWith('#')) {
+      if(!isId(source.pageId) || !source.origin) {
+        warnings.add('Markdown 只保留顶层块定位。部分链接缺少来源页，可能无法定位。')
+        return safe
+      }
+      hrefInSource=source.origin+referenceHref(source.pageId,source.pageId)+safe
+    }
+    warnings.add('Markdown 只保留顶层块定位。嵌套块链接仍指向原页，需要访问原服务器。')
+    return hrefInSource
+  }
 }
 export function pageMarkdown(doc:DocNode,pageId:string|undefined,origin:string) {
-  return writeMarkdown(doc,undefined,href=>{
-    const safe = safeLink(href)
-    if (!safe) return null
-    const local = ownLink(normalizeHref(safe,origin),pageId)
-    // Only this page's block links travel with a standalone Markdown file.
-    return local.startsWith('#b-') ? safeLink(local) : safe
-  },true)
+  const warnings=new Set<string>()
+  const md=writeMarkdown(doc,undefined,markdownLinks(doc,{pageId,origin},warnings),true)
+  return {markdown:md.markdown,warnings:[...warnings,...md.warnings]}
 }
 function contentsHtml(doc:DocNode) {
   const blocks = doc.content || []
@@ -135,19 +161,21 @@ export type GetAsset=(id:string)=>Promise<{data:Uint8Array,mime:string,name?:str
 export async function makePackage(doc:DocNode,title:string,pageId:string|undefined,get:GetAsset,origin:string) {
   requireDigest()
   const entries = new Map<string,Entry>()
+  const anchors = new Map<string,string>()
   const refs = new Map<string,{name:string, image:boolean}>()
   const external = new Set<string>()
   const warnings = new Set<string>()
-  each(doc,n=>{
+  walkDocument(doc,n=>{
+    addAnchor(anchors,n)
     if(n.type==='image' || n.type==='attachment') {
       const id=assetId(n)
       if(!id) throw Error('请先完成图片或附件上传，再下载图文包。')
       refs.set(id,{name:n.attrs?.name || n.attrs?.alt || '', image:n.type==='image' || !!refs.get(id)?.image})
     }
     for(const m of n.marks||[]) if(m.type==='link') {
-      const href=normalizeHref(String(m.attrs?.href || ''),origin)
-      const id=/^\/api\/assets\/([a-f0-9-]+)$/i.exec(href)?.[1]
-      if(isId(id) && !refs.has(id)) refs.set(id,{name:'',image:false})
+      const href=localHref(String(m.attrs?.href || ''),origin)
+      const id=localAssetId(href)
+      if(id && !refs.has(id)) refs.set(id,{name:'',image:false})
     }
   })
   if(refs.size>MAX_ASSETS) throw Error('附件数量超过 500。')
@@ -166,20 +194,27 @@ export async function makePackage(doc:DocNode,title:string,pageId:string|undefin
     files[path]=a.data
   }
   function resolve(n:DocNode) { return entries.get(assetId(n) || '')?.path || '' }
-  const normalize=(href:string)=>{
-    const value=ownLink(normalizeHref(href,origin),pageId)
-    if(value==='#document') return value
-    const safe=safeLink(value)
+  const normalize=(safe:string|null)=>{
     if(!safe) return null
-    const id=/^\/api\/assets\/([^/]+)$/.exec(safe)?.[1]
+    const id=localAssetId(safe)
     if(id && entries.has(id)) return entries.get(id)!.path
-    if(safe.startsWith('/p/')) { external.add(safe); return origin+safe }
-    return safe
+    return safe.startsWith('/p/') ? origin+safe : safe
   }
-  const md=writeMarkdown(doc,resolve,normalize,true)
+  const source={pageId,origin}
+  const markdownLink=markdownLinks(doc,source,warnings,anchors)
+  const md=writeMarkdown(doc,resolve,href=>{
+    const safe=markdownLink(href)
+    return safe && normalize(localHref(safe,origin))
+  },true)
   md.warnings.forEach(s=>warnings.add(s))
   files['document.md']=strToU8(md.markdown)
-  files['index.html']=strToU8(portableHtml(doc,title,resolve,normalize))
+  // Only the offline HTML determines which targets are outside the package.
+  files['index.html']=strToU8(portableHtml(doc,title,resolve,href=>{
+    const safe=packageHref(href,source,anchors)
+    if(safe==='#document') warnings.add(pageLinkWarning)
+    if(safe?.startsWith('/p/')) external.add(safe)
+    return normalize(safe)
+  }))
   if(external.size) warnings.add('包外页面链接需要访问原服务器。')
   const manifest:Manifest={format:'new-level-document',version:1,title,pageId,origin,documentSha256:await digest(docBytes),assets:[...entries.values()],externalLinks:[...external],warnings:[...warnings]}
   files['manifest.json']=strToU8(JSON.stringify(manifest,null,2))
@@ -190,7 +225,7 @@ export async function makePackage(doc:DocNode,title:string,pageId:string|undefin
   if(zip.length>MAX_PACKAGE) throw Error('图文包超过 128 MiB。')
   return {zip,manifest}
 }
-export function checkDoc(root: DocNode) {
+export function checkDoc(root: DocNode): asserts root is Doc {
   const types = new Set('doc heading paragraph text hardBreak horizontalRule tableOfContents footnote codeBlock blockquote bulletList orderedList taskList listItem taskItem table tableRow tableCell tableHeader image attachment'.split(' '))
   let count=0, blocks=0
   function check(n:DocNode,level:number) {
@@ -232,7 +267,7 @@ export async function openPackage(bytes:Uint8Array):Promise<ImportPackage> {
   }})
   if(!files['manifest.json'] || !files['document.json'] || !files['index.html'] || !files['document.md']) throw Error('图文包缺少必需文件。')
   const m=JSON.parse(strFromU8(files['manifest.json'])) as Manifest
-  if(m.format!=='new-level-document' || m.version!==1 || typeof m.title!=='string' || !m.title.trim() || !Array.isArray(m.assets) || m.assets.length>MAX_ASSETS || (m.pageId && !isId(m.pageId)) || !Array.isArray(m.externalLinks) || !Array.isArray(m.warnings) || [...m.externalLinks,...m.warnings].some(v=>typeof v!=='string')) throw Error('图文包清单格式不支持。')
+  if(m.format!=='new-level-document' || m.version!==1 || typeof m.title!=='string' || !m.title.trim() || !Array.isArray(m.assets) || m.assets.length>MAX_ASSETS || (m.pageId !== undefined && !isId(m.pageId)) || !Array.isArray(m.externalLinks) || !Array.isArray(m.warnings) || [...m.externalLinks,...m.warnings].some(v=>typeof v!=='string')) throw Error('图文包清单格式不支持。')
   if(m.origin !== undefined) {
     let valid=false
     try {
@@ -243,40 +278,51 @@ export async function openPackage(bytes:Uint8Array):Promise<ImportPackage> {
   }
   if(await digest(files['document.json'])!==m.documentSha256) throw Error('正文 SHA-256 校验失败。')
   const ids=new Set<string>()
+  const assets=new Map<string,Entry>()
   for(const e of m.assets) {
     if(!isId(e.id) || ids.has(e.id) || typeof e.name!=='string' || typeof e.mime!=='string' || e.path!=='assets/'+e.id+'.'+extFor(e.mime) || !Object.hasOwn(files,e.path)) throw Error('附件路径、格式或清单无效。')
     const data=files[e.path]
     if(e.size!==data.length || await digest(data)!==e.sha256) throw Error('附件校验失败：'+e.name)
     ids.add(e.id)
+    // Older archives may contain two paths for the same UUID. Validate both before deduplicating.
+    const key=e.id.toLowerCase(), previous=assets.get(key)
+    if(previous && (previous.sha256!==e.sha256 || previous.mime!==e.mime)) throw Error('同一附件 ID 对应不同的文件。')
+    assets.set(key,e)
   }
   if([...names].filter(n=>assetPath.test(n)).length!==ids.size) throw Error('存在未登记的附件文件。')
   const doc:DocNode=JSON.parse(strFromU8(files['document.json']))
   checkDoc(doc)
-  each(doc,n=>{
-    if((n.type==='image' || n.type==='attachment') && !ids.has(assetId(n) || '')) throw Error('正文引用了缺失的附件。')
+  const warnings=new Set(m.warnings)
+  walkDocument(doc,n=>{
+    if((n.type==='image' || n.type==='attachment') && !assets.has(assetId(n) || '')) throw Error('正文引用了缺失的附件。')
+    // Older archives did not describe how whole-page links are remapped.
+    for(const mark of n.marks||[]) if(mark.type==='link' && isWholeSourcePage(localHref(String(mark.attrs?.href||''),m.origin),m.pageId))
+      warnings.add(pageLinkWarning)
   })
-  return {manifest:m,files,doc}
+  // The verified manifest binds both the document and every attachment's content.
+  const manifestHash=await digest(files['manifest.json'])
+  return {manifest:{...m,assets:[...assets.values()],warnings:[...warnings]},files,doc,manifestHash}
 }
 
-export async function importPackage(pkg:ImportPackage,upload:(file:File)=>Promise<string>,origin:string) {
+export async function importPackage(pkg:ImportPackage,upload:(file:File,sourceId:string)=>Promise<string>,origin:string) {
   const assets=new Map<string,string>()
   const blockIds=new Map<string,string>()
   const doc=structuredClone(pkg.doc)
-  each(doc,n=>{
+  walkDocument(doc,n=>{
     if(n.type==='doc' || n.type==='text' || n.type==='hardBreak') return
     const old=n.attrs?.id
-    if(old && (!isId(old) || blockIds.has(old))) throw Error('块 ID 无效或重复。')
+    if(old && (!isId(old) || blockIds.has(old.toLowerCase()))) throw Error('块 ID 无效或重复。')
     const id=uuid()
-    if(old) blockIds.set(old,id)
+    if(old) blockIds.set(old.toLowerCase(),id)
     n.attrs={...n.attrs,id}
   })
   for(const e of pkg.manifest.assets) {
     const file=new File([bytesView(pkg.files[e.path])],e.name,{type:e.mime})
-    const id=await upload(file)
+    const id=await upload(file,e.id.toLowerCase())
     if(!isId(id)) throw Error('上传后附件 ID 无效。')
-    assets.set(e.id,id)
+    assets.set(e.id.toLowerCase(),id)
   }
-  each(doc,n=>{
+  walkDocument(doc,n=>{
     if(n.type==='image' || n.type==='attachment') {
       const id=assets.get(assetId(n) || '')!
       n.attrs={...n.attrs,assetId:id}
@@ -285,11 +331,12 @@ export async function importPackage(pkg:ImportPackage,upload:(file:File)=>Promis
     if(n.marks) n.marks=n.marks.flatMap(m=>{
       if(m.type==='highlight')return [{type:'highlight',attrs:{color:m.attrs?.color}}]
       if(m.type!=='link') return [{type:m.type}]
-      const raw=normalizeHref(String(m.attrs?.href || ''),pkg.manifest.origin || origin)
-      let href=ownLink(raw,pkg.manifest.pageId)
-      if(href.startsWith('/p/') && pkg.manifest.origin && pkg.manifest.origin !== origin && /^https?:$/.test(new URL(pkg.manifest.origin).protocol)) href=new URL(href,pkg.manifest.origin).href
-      if(href.startsWith('#b-') && blockIds.has(href.slice(3))) href='#b-'+blockIds.get(href.slice(3))
-      const id=/^\/api\/assets\/([^/]+)$/.exec(href)?.[1]
+      // Only the exporting site can establish ownership of absolute links.
+      let href=packageHref(String(m.attrs?.href || ''),pkg.manifest,blockIds)
+      if(!href) return []
+      if(href.startsWith('/p/') && pkg.manifest.origin && pkg.manifest.origin !== origin)
+        href=new URL(href,pkg.manifest.origin).href
+      const id=localAssetId(href)
       if(id && assets.has(id)) href='/api/assets/'+assets.get(id)
       if(href==='#document') href='#b-'+doc.content?.[0]?.attrs?.id
       return safeLink(href) ? [{type:'link',attrs:{href}}] : []
@@ -339,18 +386,15 @@ export async function treeHTML(items:TreeItem[], read:TreeReader, origin:string,
   const count = (size:number) => {
     if ((total+=size)>MAX_PACKAGE) throw Error('资料包超过 128 MiB，请减少所选页面。')
   }
-  const assetLink = (h:string) => {
-    const id=/^\/api\/assets\/([a-f0-9-]+)$/i.exec(normalizeHref(h,origin))?.[1]
-    return isId(id) ? id.toLowerCase() : null
-  }
+  const assetLink = (h:string) => localAssetId(localHref(h,origin))
   for (const item of items) {
     const doc=await read(item)
     const refs=new Set<string>()
-    each(doc,n=>{
+    walkDocument(doc,n=>{
       if (n.type==='image' || n.type==='attachment') {
         const id=assetId(n)
         if (!id) throw Error('图片或附件尚未上传完成。')
-        refs.add(id.toLowerCase())
+        refs.add(id)
       }
       for (const m of n.marks || []) {
         const id=m.type==='link' && assetLink(String(m.attrs?.href || ''))
@@ -365,7 +409,7 @@ export async function treeHTML(items:TreeItem[], read:TreeReader, origin:string,
       paths.set(id,'../'+path)
     }
     const link=(raw:string) => {
-      const safe=safeLink(normalizeHref(raw,origin))
+      const safe=safeLink(localHref(raw,origin))
       if (safe?.startsWith('#b-')) return safe
       if (safe?.startsWith('/p/')) {
         const [id,hash]=safe.slice(3).split('#')
@@ -380,7 +424,7 @@ export async function treeHTML(items:TreeItem[], read:TreeReader, origin:string,
       omitted=true
       return null
     }
-    const html=portableHtml(doc,item.title,n=>paths.get(assetId(n)?.toLowerCase() || '') || '',link)
+    const html=portableHtml(doc,item.title,n=>paths.get(assetId(n) || '') || '',link)
       .replace('<header>', '<header><a href="../index.html">返回目录</a>')
     count(strToU8(html).length)
     pages.push({id:item.id,html})

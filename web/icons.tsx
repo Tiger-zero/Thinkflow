@@ -15,6 +15,7 @@ const paths: Record<string, string> = {
   logout: 'M10 3H5q-2 0-2 2v14q0 2 2 2h5M9 12h12l-4-4m4 4-4 4',
   clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 6.5V12l3.5 2',
   outline: 'M4 5h16M8 10h12M8 15h12M4 20h16',
+  copy: 'M8 8h12v13H8zM16 8V3H3v13h5',
   newPage: 'M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M9 15l1-4L19 2l3 3-9 9z',
   import: 'M4 15v4q0 2 2 2h12q2 0 2-2v-4M12 16V3m-5 5 5-5 5 5',
   exchange: 'M3 8h17l-4-4m5 12H4l4 4',

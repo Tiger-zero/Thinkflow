@@ -584,3 +584,6 @@
   box-shadow: -3px 0 var(--ws-accent);
 }
 .editor-block-menu small { display:block; padding:5px 6px 2px; border-top:1px solid var(--ws-line); color:var(--ws-muted); font-size:11px }
+
+.file-recovery { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:12px }
+.file-recovery span { margin-right:auto; overflow-wrap:anywhere }

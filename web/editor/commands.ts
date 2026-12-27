@@ -1,8 +1,13 @@
 import type { ResolvedPos } from '@tiptap/pm/model'
 import type { Page } from '../data'
+import { pagePath } from '../links.ts'
 
 export type MenuKind = 'slash' | 'reference' | 'blockReference' | 'embed' | 'plus' | 'toolbar'
 export type MenuQuery = { kind: MenuKind, query: string, start: number }
+
+export const inlineFormats = [
+  ['bold','加粗'], ['italic','斜体'], ['underline','下划线'], ['strike','删除线'], ['code','行内代码'],
+] as const
 
 export const blockCommands = [
   ['p','正文','T','wb','文本 段落 paragraph text'],
@@ -18,8 +23,8 @@ export const blockCommands = [
   ['snippet','常用清单','task','snippet','片段 模板 巡检 摘录 会议 qingdan'],
   ['footnote','插入脚注','link','footnote','脚注 复用 引用 jz jiaozhu fn'],
   ['quote','引用','quote','yswz','引述文字 quote yinyong'],
-  ['image','图片','image','tp','image tupian photo'],
-  ['file','附件','attach','fj','attachment file fujian'],
+  ['image','图片','image','tp','image tupian photo picture img'],
+  ['file','附件','attach','fj','attachment file fujian 文件 wj'],
   ['table','普通表格','table','jdbg','简单表格 table simpletable biaoge'],
   ['recent','最近图片','image','recent','素材 复用 zuijin'],
   ['mermaid','Mermaid 图表','code','mermaid','流程图 时序图'],
@@ -33,9 +38,9 @@ export const blockCommands = [
   ['graph','打开页面关系图','panel','network','ymgxt 关系图'],
   ['mindmap','打开大纲思维导图','panel','mindmap','swdt naotu brainmap 脑图'],
   ['present','进入演示模式','panel','present','yanshi 幻灯片'],
-  ['page','新建子页面','page','page','ym yemian 页面 子页'],
+  ['page','新建子页面','page','page','ym yemian 页面 子页 子文档 ziye zy'],
   ['embed','嵌入原文','link','embed','只读 qianru qr 原文'],
-  ['rule','分割线','rule','fgx','divider horizontal rule fengexian'],
+  ['rule','分割线','rule','fgx','divider horizontal rule fengexian horizontalrule 水平线 hr'],
 ]
 
 // Conversion targets only affect an existing text block. Keep ordinary slash
@@ -105,7 +110,7 @@ export function menuOptions(menu: MenuQuery, pages: Map<string,Page>,
   hits: {pageId: string, blockId: string, title: string, text: string}[] = []) {
   if (menu.kind === 'blockReference' || menu.kind === 'embed') {
     return hits.map(hit => ({
-      key: '/p/' + hit.pageId + '#b-' + hit.blockId,
+      key: pagePath(hit.pageId, hit.blockId),
       label: hit.text.replace(/\s+/g, ' ').trim(), sign: 'page', hint: hit.title,
     }))
   }

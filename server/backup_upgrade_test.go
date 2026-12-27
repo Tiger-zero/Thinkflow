@@ -29,18 +29,13 @@ func TestRestorePendingLiveV005(t *testing.T) {
 		backupSQL(t, a, "INSERT INTO schema_migrations(name) VALUES($1)", name)
 	}
 	backupSQL(t, a, "INSERT INTO users(username,password_hash) VALUES('legacy','test')")
-	page, linked, paragraph := uuid.NewString(), uuid.NewString(), uuid.NewString()
-	for _, id := range []string{page, linked} {
-		initial := fmt.Sprintf(`{"type":"doc","content":[{"type":"paragraph","attrs":{"id":"%s"}}]}`, uuid.NewString())
-		backupSQL(t, a, `WITH created AS (
-			INSERT INTO pages(id,owner_id,title,position) SELECT $1,id,'旧页面',1 FROM users RETURNING id
-		) INSERT INTO page_versions(page_id,version,doc) SELECT id,1,$2 FROM created`, id, initial)
-	}
+	page, linked, paragraph, linkedBlock := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	seedLegacyPages(t, a, page, linked)
 	pending := fmt.Sprintf(`{"type":"doc","content":[
 		{"type":"paragraph","attrs":{"id":"%s"},"content":[
-			{"type":"text","text":"最后的协作修改","marks":[{"type":"link","attrs":{"href":"/p/%s"}}]}
+			{"type":"text","text":"最后的协作修改","marks":[{"type":"link","attrs":{"href":"/p/%s#b-%s"}}]}
 		]}
-	]}`, paragraph, linked)
+	]}`, paragraph, linked, linkedBlock)
 	backupSQL(t, a, `INSERT INTO live_documents(page_id,seq,state,pending,guest) VALUES($1,1,'state',$2,true)`, page, pending)
 	backupSQL(t, a, `INSERT INTO blocks(id,page_id,type,body,ordinal) VALUES($1,$2,'paragraph','最后的协作修改',1)`, paragraph, page)
 	id, err := a.performBackup(ctx, false, "", nil)
@@ -59,11 +54,24 @@ func TestRestorePendingLiveV005(t *testing.T) {
 	err = target.db.QueryRow(ctx, `
 		SELECT p.head_version=2 AND v.guest AND v.doc=$2::jsonb
 		  AND b.linked_pages=ARRAY[$3::uuid] AND NOT b.task_done
+		  AND b.linked_blocks=ARRAY[$4::text]
 		  AND NOT EXISTS(SELECT FROM live_documents)
 		  AND to_regnamespace('thinkflow_restore_in_progress') IS NULL
 		FROM pages p JOIN page_versions v ON (v.page_id,v.version)=(p.id,p.head_version)
-		JOIN blocks b ON b.page_id=p.id WHERE p.id=$1`, page, pending, linked).Scan(&valid)
+		JOIN blocks b ON b.page_id=p.id WHERE p.id=$1`, page, pending, linked, "/p/"+linked+"#b-"+linkedBlock).Scan(&valid)
 	if err != nil || !valid {
 		t.Fatal("pending edit must survive migration and checkpoint", err)
+	}
+}
+
+// Seed the old schema directly. Today's create API requires columns that
+// cannot exist in these fixtures until we exercise the upgrade.
+func seedLegacyPages(t *testing.T, a *App, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		initial := fmt.Sprintf(`{"type":"doc","content":[{"type":"paragraph","attrs":{"id":"%s"}}]}`, uuid.NewString())
+		backupSQL(t, a, `WITH created AS (
+			INSERT INTO pages(id,owner_id,title,position) SELECT $1,id,'旧页面',1 FROM users RETURNING id
+		) INSERT INTO page_versions(page_id,version,doc) SELECT id,1,$2 FROM created`, id, initial)
 	}
 }

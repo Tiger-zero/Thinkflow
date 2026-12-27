@@ -17,6 +17,7 @@ func TestIndexChanges(t *testing.T) {
 		func(b *indexedBlock) { b.Body = "abc" }, func(b *indexedBlock) { b.TaskState = "doing" },
 		func(b *indexedBlock) { b.Image = "asset" }, func(b *indexedBlock) { b.Checked = true },
 		func(b *indexedBlock) { b.LinkedPages = []string{"link"} }, func(b *indexedBlock) { b.TaskDate = "2027-01-01" },
+		func(b *indexedBlock) { b.LinkedBlocks = []string{"target"} },
 	} {
 		b := slices.Clone(a)
 		change(&b[1])

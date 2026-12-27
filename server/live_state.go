@@ -83,7 +83,7 @@ func (room liveRoom) indexCommit(ctx context.Context, tx pgx.Tx, doc document, p
 	if p != nil && room.prior.blocks[*p.Index].Body != p.Text {
 		tag, err := tx.Exec(ctx, `UPDATE blocks SET body=$3
 			WHERE page_id=$1 AND id=$2 AND ordinal=$4 AND type='paragraph'
-			AND linked_pages='{}' AND NOT task_done AND task_state='' AND task_date='' AND image_asset IS NULL
+			AND linked_pages='{}' AND linked_blocks='{}' AND NOT task_done AND task_state='' AND task_date='' AND image_asset IS NULL
 			AND body IS DISTINCT FROM $3`, room.page, p.ID, p.Text, *p.Index+1)
 		if err != nil || tag.RowsAffected() == 1 {
 			return err

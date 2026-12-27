@@ -54,6 +54,19 @@ test('离线搜索分别定位嵌套段落，不重复返回容器或跨块匹�
   assert.deepEqual(await find('abc\nabc'), [])
 })
 
+test('离线正文不返回同名标题，段落候选排除附件，长片段截取不拆开 Unicode 字符', async () => {
+  const content = [
+    {type:'paragraph',attrs:{id:'text'},content:[{type:'text',text:'📦'.repeat(40)+'电控盒'+'证'.repeat(200)}]},
+    {type:'attachment',attrs:{id:'asset',name:'电控盒.pdf'}},
+  ]
+  async function* entries() { yield {id:'a',doc:{content}} }
+  const find = kind => offlineHits(entries(), pages, '电控', new AbortController().signal, ()=>{}, kind)
+  const hits = await find('body')
+  assert.deepEqual(hits.map(h=>h.blockId), ['text','asset'])
+  assert.equal(hits[0].text, '📦'.repeat(24)+'电控盒'+'证'.repeat(98))
+  assert.deepEqual(await find('blocks'), hits.slice(0,1))
+})
+
 test('切换搜索词可以中断单篇长文的转换', async () => {
   const controller = new AbortController()
   async function* entries() { yield cached('a', 2000); assert.fail('不应读取下一篇') }

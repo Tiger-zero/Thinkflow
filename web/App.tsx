@@ -13,7 +13,7 @@ const loading = (
 )
 const Workspace = feature('工作区', () => import('./Workspace'), loading)
 
-function Welcome({ children }: { children: ReactNode }) {
+export function Welcome({ children }: { children: ReactNode }) {
   return (
     <main className="ws-login">
       <Brand />
@@ -24,7 +24,7 @@ function Welcome({ children }: { children: ReactNode }) {
     </main>
   )
 }
-function Login({ initialSetup, connected }: { initialSetup: boolean; connected: () => Promise<void> }) {
+export function Login({ initialSetup = false, connected, title = '登录文档工作区' }: { initialSetup?: boolean; title?: string; connected: () => Promise<void> }) {
   const [error, setError] = useState(''),
     [setup, setSetup] = useState(initialSetup),
     [showPassword, setShowPassword] = useState(false),
@@ -61,7 +61,7 @@ function Login({ initialSetup, connected }: { initialSetup: boolean; connected: 
   }
   return (
     <Welcome>
-      <h1>{setup ? '创建首个管理员' : '登录文档工作区'}</h1>
+      <h1>{setup ? '创建首个管理员' : title}</h1>
       {setup && (
         <p className="ws-setup-hint" id="setup-tip">
           从 Docker 的 <strong>app</strong> 容器日志中复制「Thinkflow 首次初始化码」。如已配置自定义初始化码，请使用该值。
@@ -102,8 +102,30 @@ function Login({ initialSetup, connected }: { initialSetup: boolean; connected: 
     </Welcome>
   )
 }
+export function ReaderExit({ onExit }: { onExit: () => void }) {
+  const [busy,setBusy] = useState(false)
+  const [failed,setFailed] = useState(false)
+  async function logout() {
+    setBusy(true)
+    try {
+      await api('logout','POST')
+      await endPageSession()
+      onExit()
+    } catch {
+      setFailed(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <>
+    {failed && <p role="alert">未能退出，请联网重试。</p>}
+    <button type="button" className="ws-primary" disabled={busy} onClick={logout}>退出登录</button>
+  </>
+}
+
+type Session = User & { reader?: boolean }
 export default function App({ prepareOffline }: { prepareOffline: () => void }) {
-  const [user, setUser] = useState<User | null | undefined>(),
+  const [user, setUser] = useState<Session | null | undefined>(),
     [setup, setSetup] = useState(false),
     [expired, setExpired] = useState(false),
     [warning, setWarning] = useState(false),
@@ -117,7 +139,12 @@ export default function App({ prepareOffline }: { prepareOffline: () => void }) 
       setUser(user)
     }
     try {
-      const { id, username, instanceId } = await api<OnlineUser>('me')
+      const { id, username, instanceId, reader } = await api<OnlineUser & Session>('me')
+      if (reader) {
+        await endPageSession()
+        setUser({ id, username, reader })
+        return
+      }
       // Persist identity only. Template capabilities are checked online per operation.
       const u: User = { id, username, instanceId }
       setSetup(false)
@@ -154,5 +181,10 @@ export default function App({ prepareOffline }: { prepareOffline: () => void }) 
     )
   if (user === undefined) return loading
   if (!user) return <Login initialSetup={setup} connected={bootstrap} />
+  if (user.reader) return <Welcome>
+    <h1>请打开收到的分享链接</h1>
+    <p>当前账号仅可在线阅读已获授权的页面。</p>
+    <ReaderExit onExit={() => setUser(null)} />
+  </Welcome>
   return <Workspace key={user.id} user={user} expired={expired} cacheWarning={warning} signout={() => setUser(null)} />
 }

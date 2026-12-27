@@ -6,6 +6,7 @@ export type Modal = {
   type:
     | 'help'
     | 'share'
+    | 'namedShare'
     | 'new'
     | 'rename'
     | 'move'
@@ -13,6 +14,7 @@ export type Modal = {
     | 'trash'
     | 'search'
     | 'graph'
+    | 'backlinks'
     | 'history'
     | 'retention'
     | 'backups'

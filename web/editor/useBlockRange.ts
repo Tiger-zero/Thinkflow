@@ -22,7 +22,7 @@ function decorate(range?:Range) {
 
 // The endpoints are top-level boundaries in one specific document. Never map
 // the selection through an intervening edit or silently move a different span.
-export function useBlockRange(editor:Editor|null, readOnly:boolean, close:()=>void, warn:(message:string)=>void) {
+export function useBlockRange(editor:Editor|null, pageId:string, readOnly:boolean, close:()=>void, warn:(message:string)=>void) {
   const [range,setRange]=useState<Range>()
   const batch=range && range.count>1 ? range : undefined
 
@@ -97,7 +97,7 @@ export function useBlockRange(editor:Editor|null, readOnly:boolean, close:()=>vo
     const fragment=doc.content.cut(from,to)
     const tr=editor.state.tr
     let at=to
-    if (action==='copy') tr.insert(at,duplicateFragment(fragment))
+    if (action==='copy') tr.insert(at,duplicateFragment(fragment,{pageId,origin:location.origin}))
     else {
       const dest=action==='up' ? from-(doc.resolve(from).nodeBefore?.nodeSize??0) :
         action==='down' ? to+(doc.resolve(to).nodeAfter?.nodeSize??0) : action

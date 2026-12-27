@@ -1,243 +1,24 @@
 import type { Node as EditorNode } from '@tiptap/pm/model'
 import { SaveTiming, saveTimingEnabled } from './saveTiming'
 import { uuid } from './uuid.js'
+import { copyDoc } from './document'
 import { applyEdit, matchesEdit, paragraphPatch, type BlockEdit } from './editor/changes'
-export { uuid }
+import { claimDraft, draftPrefix, rememberDraftSession } from './drafts'
+import { api, HttpError, rejectedPatch } from './http'
+import type { Doc, Draft, Pending, RoomState, Snapshot, User } from './model'
+import { draftEntries, list, store, type StorageEntry } from './storage'
 
-export type Doc = { type: 'doc'; content: any[] }
-export type Page = {
-  id: string
-  title: string
-  parentId: string | null
-  version: number
-  createdAt?: string | null
-  deletedAt: string | null
-  position: number
-}
-export type Snapshot = Page & { cacheGeneration?: string; instanceId: string; doc: Doc; live?: boolean; outline?: { id: string; level: number; text: string }[] }
-export type RoomState = { dirty: boolean; lost: boolean; ready: boolean; version: number; currentDoc: () => Doc }
-export type User = { id: string; username: string; instanceId?: string }
+// Keep the workspace API stable. The writer coordinates saves, and all callers
+// use the same transport, cache policy, draft leases and IndexedDB connection.
+export { copyDoc, uuid }
+export { api, HttpError, rejectedPatch, scopeHeaders } from './http'
+export { emptyDoc, type Doc, type Draft, type Page, type Snapshot, type SiteScope, type RoomState,
+  type User, type OnlineUser, type TemplateCopyRequest, type CreateReceipt } from './model'
+export { setPagePolicy } from './pagePolicy'
+export { cachedPages, clearOfflineIdentity, list, read, store } from './storage'
 
-// The workspace installs this policy once per authenticated session. Keep HTTP
-// and IndexedDB primitives independent of the higher-level cache module.
-type PagePolicy = {
-  start: (id: string) => (status: number, page?: Snapshot) => Promise<void>
-  mayStore: (key: string, page: Snapshot) => boolean
-}
-let pagePolicy: PagePolicy | undefined
-export function setPagePolicy(policy: PagePolicy) { pagePolicy = policy }
-
-export type OnlineUser = User & { capabilities?: { templateCopyV1?: boolean } }
-export type TemplateCopyRequest = {
-  sourceId: string; title: string; parentId: string | null; instanceId: string; key: string
-}
-export type CreateReceipt = { id: string; instanceId: string; version: number }
-
-export const emptyDoc = (): Doc => ({ type: 'doc', content: [{ type: 'paragraph' }] })
-export class HttpError extends Error {
-  constructor(
-    public status: number,
-    public data: any,
-  ) {
-    super(data.message || data.error || '请求失败（' + status + '）')
-  }
-}
-// A legacy server that only understands full docs rejects a patch. Neither
-// conflicts nor ambiguous transport failures may switch the request format.
-export function rejectedPatch(error: unknown) {
-  return error instanceof HttpError && (error.status === 400 || error.status === 413)
-}
-export async function api<T = any>(
-  path: string, method = 'GET', data?: any, signal?: AbortSignal, headers?: Record<string, string>,
-  onSend?: () => void,
-): Promise<T> {
-  // Only a full GET can establish that the page is gone. In particular,
-  // /blocks/:id, history, and the private-library filter have other semantics.
-  const id = method === 'GET' && /^pages\/([a-f0-9-]{36})$/i.exec(path)?.[1]
-  const check = id ? pagePolicy?.start(id.toLowerCase()) : undefined
-  const file = data instanceof FormData
-  const options: RequestInit = {
-    method,
-    signal,
-    cache: 'no-store',
-    credentials: 'same-origin',
-    redirect: check ? 'manual' : 'follow',
-    headers: data !== undefined && !file ? { ...headers, 'Content-Type': 'application/json' } : headers,
-    body: data === undefined ? undefined : file ? data : JSON.stringify(data),
-  }
-  // Serialization can dominate a large save. Start the network clock only now.
-  if (saveTimingEnabled) onSend?.()
-  const response = await fetch('/api/' + path, options)
-  if (!response.ok) {
-    await check?.(response.status)
-    throw new HttpError(response.status, (await response.json().catch(() => null)) ?? {})
-  }
-  if (check) {
-    const page = await response.json()
-    signal?.throwIfAborted()
-    await check(response.status, page)
-    return page
-  }
-  if (response.status === 204) return {} as T
-  // A truncated success response must never acknowledge a save or a cleanup.
-  return response.json()
-}
-let opened: Promise<IDBDatabase> | undefined
-function db() {
-  if (!opened)
-    opened = new Promise((resolve, reject) => {
-      const req = indexedDB.open('thinkflow-workspace', 1)
-      req.onupgradeneeded = () => req.result.createObjectStore('items')
-      req.onerror = () => {
-        opened = undefined
-        reject(req.error)
-      }
-      req.onsuccess = () => resolve(req.result)
-    })
-  return opened
-}
-// The string key holds a complete checkpoint.
-// Numeric sequence numbers sort compound keys in replay order in IndexedDB.
-function patchKeys(key: string) {
-  return IDBKeyRange.bound([key, 0], [key, Infinity])
-}
-async function loadDrafts(range: IDBKeyRange): Promise<Draft[]> {
-  const database = await db()
-  return new Promise((resolve, reject) => {
-    const tx = database.transaction('items')
-    const items = tx.objectStore('items')
-    const drafts: Draft[] = []
-    const scan = items.openCursor(range)
-    scan.onsuccess = () => {
-      const cursor = scan.result
-      if (!cursor) return
-      const draft: Draft = cursor.value
-      const journal = items.getAll(patchKeys(String(cursor.key)))
-      journal.onsuccess = () => {
-        for (const entry of journal.result) {
-          draft.doc = applyEdit(draft.doc, entry.patch)
-          draft.seq = entry.seq
-          draft.at = entry.at
-        }
-        drafts.push(draft)
-        cursor.continue()
-      }
-    }
-    tx.oncomplete = () => resolve(drafts)
-    tx.onabort = () => reject(tx.error || new Error('读取草稿失败'))
-  })
-}
-export async function read<T>(key: string): Promise<T | undefined> {
-  if (key.includes('/draft/')) return (await loadDrafts(IDBKeyRange.only(key)))[0] as T | undefined
-  const database = await db()
-  return new Promise((resolve, reject) => {
-    const req = database.transaction('items').objectStore('items').get(key)
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
-  })
-}
-export async function list<T>(prefix: string): Promise<T[]> {
-  if (prefix.includes('/draft/')) return await loadDrafts(IDBKeyRange.bound(prefix, prefix + '\uffff')) as T[]
-  const database = await db()
-  return new Promise((resolve, reject) => {
-    const req = database
-      .transaction('items')
-      .objectStore('items')
-      .getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'))
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
-  })
-}
-// Close each cursor transaction before processing text, so searching never
-// holds a read lock over a long document or delays the next draft write.
-export async function* cachedPages(userId: string, pages: ReadonlyMap<string, Page>, signal: AbortSignal) {
-  const database = await db()
-  const prefix = userId + '/page/'
-  let after = ''
-  do {
-    signal.throwIfAborted()
-    const range = IDBKeyRange.bound(after || prefix, prefix + '\uffff', !!after)
-    after = ''
-    const batch = await new Promise<Snapshot[]>((resolve, reject) => {
-      const tx = database.transaction('items')
-      const scan = tx.objectStore('items').openCursor(range)
-      const entries: Snapshot[] = []
-      let scanned = 0
-      scan.onsuccess = () => {
-        const cursor = scan.result
-        if (!cursor || signal.aborted) return
-        const key = String(cursor.key)
-        if (pages.has(key.slice(prefix.length))) entries.push(cursor.value)
-        scanned++
-        if (entries.length === 4 || scanned === 64) after = key
-        else cursor.continue()
-      }
-      tx.oncomplete = () => resolve(entries)
-      tx.onabort = () => reject(tx.error || new Error('读取离线副本失败'))
-    })
-    signal.throwIfAborted()
-    yield* batch
-  } while (after)
-}
-export async function store(entries: [IDBValidKey, any][]) {
-  const database = await db()
-  return new Promise<void>((resolve, reject) => {
-    const tx = database.transaction('items', 'readwrite')
-    const items = tx.objectStore('items')
-    try {
-      for (const [key, value] of entries) {
-        if (typeof key === 'string' && key.includes('/draft/')) items.delete(patchKeys(key))
-        if (value === undefined) items.delete(key)
-        else if (typeof key !== 'string' || !key.includes('/page/') || pagePolicy?.mayStore(key, value)) {
-          items.put(value, key)
-        }
-      }
-    } catch (error) {
-      tx.abort()
-      reject(error)
-      return
-    }
-    tx.oncomplete = () => resolve()
-    tx.onabort = () => reject(tx.error || new Error('本机存储不可用'))
-    tx.onerror = () => reject(tx.error)
-  })
-}
-const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
-const tabKey = 'thinkflow-tab'
-export const tab = nav?.type === 'reload' ? sessionStorage.getItem(tabKey) || uuid() : uuid()
-try { sessionStorage.setItem(tabKey, tab) } catch { /* Keep the generated tab ID in memory. */ }
-
-// A live writer owns its draft until the document closes. The browser also releases
-// this lock on a process exit, when sessionStorage may no longer identify the tab.
-async function lockDraft(key: string): Promise<(() => void) | undefined> {
-  return new Promise((resolve, reject) => {
-    navigator.locks.request('thinkflow-workspace/' + key, { ifAvailable: true }, (lock) => {
-      if (!lock) return resolve(undefined)
-      return new Promise<void>((release) => resolve(release))
-    }).catch(reject)
-  })
-}
-
-interface Pending {
-  baseVersion: number
-  baseInstanceId?: string
-  key: string
-  doc: Doc
-  patch?: ReturnType<typeof paragraphPatch>
-  seq: number
-}
-export interface Draft {
-  lockProtected?: boolean
-  baseInstanceId?: string
-  doc: Doc
-  version: number
-  seq: number
-  pending?: Pending
-  at: number
-  session: string
-  title: string
-}
 type Conflict = Pick<Snapshot, 'doc' | 'version' | 'instanceId'>
+type DraftContent = Pick<Draft, 'doc' | 'baseInstanceId' | 'pending'>
 export class Writer {
   room?: RoomState
   private liveShare = false
@@ -309,59 +90,14 @@ export class Writer {
       if (selected) throw new Error('此页正在实时协作，请将本机草稿另存为新页。')
       return new Writer(user, page, undefined, uuid(), () => {})
     }
-    const prefix = 'thinkflow/' + user.id + '/draft/' + page.id + '/'
-    // A window opened from another tab can inherit its sessionStorage. Without
-    // exclusive locks, only a reload can safely reuse that window's selection.
-    const remembered = navigator.locks || nav?.type === 'reload' ? sessionStorage.getItem(prefix) : null
-    const own = remembered || tab
-    const candidates = await list<Draft>(prefix)
-    const preferred = candidates.find((d) => d.session === (selected || own))
-      || (!selected && candidates.length === 1 ? candidates[0] : undefined)
-    if (selected && !preferred) throw new Error('此草稿已在另一窗口处理，请重新打开页面。')
-    // A browser without Web Locks may be actively writing a
-    // draft without holding a lock. Only copy those across sessions by explicit choice.
-    const canAdopt = preferred && (preferred.session === own || (navigator.locks && preferred.lockProtected))
-    if (canAdopt) {
-      const release = navigator.locks ? await lockDraft(prefix + preferred.session) : () => {}
-      if (release) {
-        try {
-          const draft = await read<Draft>(prefix + preferred.session)
-          if (draft) return new Writer(user, page, draft, preferred.session, release)
-          if (selected) throw new Error('此草稿已在另一窗口处理，请重新打开页面。')
-        } catch (error) {
-          release()
-          throw error
-        }
-        release()
-      } else if (selected) {
-        throw new Error('另一窗口正在编辑此草稿，请关闭该窗口后继续，或将草稿另存为新页。')
-      }
-    }
-    let session = uuid()
-    let release = navigator.locks ? await lockDraft(prefix + session) : () => {}
-    while (!release) {
-      session = uuid()
-      release = await lockDraft(prefix + session)
-    }
-    try {
-      let copy: Draft | undefined
-      if (selected) {
-        const draft = await read<Draft>(prefix + selected)
-        if (!draft) throw new Error('此草稿已在另一窗口处理，请重新打开页面。')
-        copy = { ...draft, session, lockProtected: !!navigator.locks }
-        await store([[prefix + session, copy]])
-      }
-      return new Writer(user, page, copy, session, release)
-    } catch (error) {
-      release()
-      throw error
-    }
+    const {draft, session, release} = await claimDraft(draftPrefix(user.id,page.id), selected)
+    return new Writer(user, page, draft, session, release)
   }
   constructor(
     public user: User,
     public page: Snapshot,
     draft: Draft | undefined,
-    private session: string,
+    readonly session: string,
     private release: () => void,
   ) {
     this.doc = this.initial = draft?.doc || page.doc
@@ -374,12 +110,11 @@ export class Writer {
     this.dirty = !!draft
     this.localSeq = this.seq
     this.confirmedSeq = draft ? -1 : this.seq
-    this.draftPrefix = 'thinkflow/' + user.id + '/draft/' + page.id + '/'
+    this.draftPrefix = draftPrefix(user.id,page.id)
     this.key = this.draftPrefix + session
   }
   rememberSession() {
-    try { sessionStorage.setItem(this.draftPrefix, this.session) }
-    catch { /* IndexedDB and the draft lock still protect this session. */ }
+    rememberDraftSession(this.draftPrefix, this.session)
   }
   async others() {
     return (await list<Draft>(this.draftPrefix)).filter((x) => x.session !== this.session).sort((a, b) => b.at - a.at)
@@ -397,7 +132,7 @@ export class Writer {
       title: this.page.title,
     }
   }
-  private write(entries: [IDBValidKey, any][], fallback?: Draft, phase: 'draft' | 'checkpoint' | 'cache' = 'draft') {
+  private write(entries: StorageEntry[], fallback?: Draft, phase: 'draft' | 'checkpoint' | 'cache' = 'draft') {
     // A skipped patch would invalidate subsequent offsets. Repair the entire
     // checkpoint after any failed write, even when later edits were already queued.
     // Capture the queued edit, never the possibly newer seq at completion.
@@ -446,13 +181,7 @@ export class Writer {
     const seq = this.seq
     this.timing?.mark('edit', seq)
     this.notify()
-    const entries: [IDBValidKey, any][] = []
-    // Bound offline replay time. Starting a draft pins its own base in the same
-    // transaction so another tab refreshing the page cache cannot change it.
-    if (patch && seq % 128 !== 0) {
-      if (base) entries.push([this.key, base])
-      entries.push([[this.key, seq], {seq, at: snapshot.at, patch}])
-    } else entries.push([this.key, snapshot])
+    const entries = draftEntries(this.key, snapshot, base, patch)
     void this.write(entries, snapshot).then(() => {
       if (this.dirty && this.seq === seq) this.notify()
     })
@@ -477,18 +206,25 @@ export class Writer {
     clearTimeout(this.timer)
     if (!this.stopped && !this.page.live && !this.paused && this.dirty && !this.conflict && !this.checkpointRequired) this.timer = setTimeout(() => void this.flush(), delay)
   }
-  private get unknownBaseline() {
-    return !this.baseInstanceId || this.baseInstanceId !== this.page.instanceId ||
-      (this.pending && this.pending.baseInstanceId !== this.baseInstanceId)
+  private knownBaseline(draft: DraftContent = this) {
+    return !!draft.baseInstanceId && draft.baseInstanceId === this.page.instanceId &&
+      (!draft.pending || draft.pending.baseInstanceId === draft.baseInstanceId)
+  }
+  copyDraft(origin: string, draft: DraftContent = this) {
+    // A restore can change the instance without changing the address or page ID.
+    const sameInstance = this.knownBaseline(draft) &&
+      (!this.conflict || this.conflict.instanceId === draft.baseInstanceId) &&
+      (!this.user.instanceId || this.user.instanceId === draft.baseInstanceId)
+    return copyDoc(draft.doc, {pageId: this.page.id, origin: sameInstance ? origin : undefined})
   }
   private compare({ doc, version, instanceId }: Conflict) {
     this.conflict = { doc, version, instanceId }
   }
   get instanceConflict() {
-    return this.unknownBaseline || this.conflict?.instanceId !== this.baseInstanceId
+    return !this.knownBaseline() || this.conflict?.instanceId !== this.baseInstanceId
   }
   checkBaseline() {
-    if (this.dirty && this.unknownBaseline) this.compare(this.page)
+    if (this.dirty && !this.knownBaseline()) this.compare(this.page)
   }
   async flush() {
     clearTimeout(this.timer)
@@ -505,7 +241,7 @@ export class Writer {
     let confirmed = false
     try {
       // A draft opened from an offline cache has not seen a live baseline yet.
-      if (this.unknownBaseline) {
+      if (!this.knownBaseline()) {
         this.compare(await api<Snapshot>('pages/' + this.page.id))
         return
       }
@@ -615,31 +351,4 @@ export class Writer {
     this.stop()
     await deletion
   }
-}
-export function copyDoc(doc: Doc, sourcePage?: string): Doc {
-  const result = structuredClone(doc)
-  const ids = new Map<string, string>()
-  function walk(node: any, visit: (node: any) => void) {
-    visit(node)
-    node.content?.forEach((c: any) => walk(c, visit))
-  }
-  walk(result, (n) => {
-    if (typeof n.attrs?.id === 'string' && n.attrs.id) {
-      const id = uuid()
-      ids.set(n.attrs.id.toLowerCase(), id)
-      n.attrs.id = id
-    }
-  })
-  walk(result, (n) => {
-    for (const m of n.marks || []) {
-      if (m.type !== 'link') continue
-      const href = m.attrs?.href
-      if (typeof href !== 'string') continue
-      const match = href.match(/^(?:\/p\/([^/#]+))?#b-([\w-]+)$/)
-      if (!match || (match[1] && match[1].toLowerCase() !== sourcePage?.toLowerCase())) continue
-      const target = ids.get(match[2].toLowerCase())
-      if (target) m.attrs.href = '#b-' + target
-    }
-  })
-  return result
 }

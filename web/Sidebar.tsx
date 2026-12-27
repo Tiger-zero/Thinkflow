@@ -1,3 +1,4 @@
+import { useReadingProtection } from './reading'
 import { TaskEntry } from './TaskEntry'
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref, type RefObject } from 'react'
 import { api, type Page, type User } from './data'
@@ -85,11 +86,13 @@ const PageRow = memo(function PageRow({
   p, siblings, order, depth, query, expandable, parent, isCollapsed, selected, selectedLink, active, menuOpen,
   busy, setMenu, manage, dragged, drop, setDrop, open, side, fold, moveTree, actionable, ancestors,
 }: RowProps) {
+  const protectedMode = useReadingProtection()
   return (
     <div
       data-ws-menu
-      draggable
+      draggable={!protectedMode}
       onDragStart={(e) => {
+        if (protectedMode) return e.preventDefault()
         dragged.current = p
         e.dataTransfer.setData('application/x-page-id', p.id)
         e.dataTransfer.effectAllowed = 'move'
@@ -100,7 +103,7 @@ const PageRow = memo(function PageRow({
       }}
       onDragOver={(e) => {
         if (
-          !dragged.current ||
+          protectedMode || !dragged.current ||
           dragged.current.id === p.id ||
           ancestors(p).some((a) => a.id === dragged.current?.id)
         )
@@ -114,7 +117,7 @@ const PageRow = memo(function PageRow({
       onDrop={(e) => {
         e.preventDefault()
         const source = dragged.current
-        if (source && drop) void actionable(() => moveTree(source, p, drop))
+        if (!protectedMode && source && drop) void actionable(() => moveTree(source, p, drop))
         dragged.current = undefined
         setDrop(undefined)
       }}
@@ -148,11 +151,11 @@ const PageRow = memo(function PageRow({
         <span>{query ? highlight(p.title, query) : p.title}</span>
       </button>
       <span className={'ws-actions ' + (menuOpen ? 'shown' : '')}>
-        <Tool
+        {!protectedMode && <Tool
           name="plus"
           label={'在「' + p.title + '」下新建子页'}
           click={() => manage('new', undefined, p.id)}
-        />
+        />}
         <Tool
           name="more"
           label={'管理「' + p.title + '」'}
@@ -162,27 +165,29 @@ const PageRow = memo(function PageRow({
       {menuOpen && (
         <PageMenu>
           <button onClick={()=>side(p.id)}><Icon name="file"/>在右侧打开</button>
-          <button onClick={() => manage('rename', p)}><Icon name="newPage" />重命名</button>
-          <button onClick={() => manage('move', p)}><Icon name="move" />移动到…</button>
-          <button
-            disabled={busy || order === 0}
-            onClick={() => {
-              setMenu('')
-              void actionable(() => moveTree(p, siblings[order - 1], 'before'))
-            }}
-          >
-            <Icon name="up" />上移
-          </button>
-          <button
-            disabled={busy || order === siblings.length - 1}
-            onClick={() => {
-              setMenu('')
-              void actionable(() => moveTree(p, siblings[order + 1], 'after'))
-            }}
-          >
-            <Icon name="down" />下移
-          </button>
-          <button className="ws-danger" onClick={() => manage('delete', p)}><Icon name="trash" />移到回收站</button>
+          {!protectedMode && <>
+            <button onClick={() => manage('rename', p)}><Icon name="newPage" />重命名</button>
+            <button onClick={() => manage('move', p)}><Icon name="move" />移动到…</button>
+            <button
+              disabled={busy || order === 0}
+              onClick={() => {
+                setMenu('')
+                void actionable(() => moveTree(p, siblings[order - 1], 'before'))
+              }}
+            >
+              <Icon name="up" />上移
+            </button>
+            <button
+              disabled={busy || order === siblings.length - 1}
+              onClick={() => {
+                setMenu('')
+                void actionable(() => moveTree(p, siblings[order + 1], 'after'))
+              }}
+            >
+              <Icon name="down" />下移
+            </button>
+            <button className="ws-danger" onClick={() => manage('delete', p)}><Icon name="trash" />移到回收站</button>
+          </>}
         </PageMenu>
       )}
     </div>
@@ -193,6 +198,7 @@ export default function Sidebar({
   ref, user, livePages, current, recent, mobile, hidden, menu, busy, setMenu,
   closeMobile, today, side, open, manage, ancestors, actionable, pagesList,
 }: Props) {
+  const protectedMode = useReadingProtection()
   const [treeOpen, setTreeOpen] = useState(true)
   const collapsedKey = 'thinkflow/' + user.id + '/collapsed'
   const [savedCollapsed, setSavedCollapsed] = useState(() => {
@@ -343,7 +349,7 @@ export default function Sidebar({
           <div className="ws-menu">
             <strong title={user.username}>{user.username}</strong>
             <button onClick={() => manage('settings')}><Icon name="settings" />工作区设置</button>
-            <button onClick={() => manage('exchange')}><Icon name="exchange" />导入与导出</button>
+            {(!protectedMode || current) && <button onClick={() => manage('exchange')}><Icon name="exchange" />{protectedMode ? '导出文档' : '导入与导出'}</button>}
             <button onClick={() => manage('logout')}><Icon name="logout" />退出登录</button>
           </div>
         )}
@@ -359,10 +365,10 @@ export default function Sidebar({
           }} />
         <Tool name="clock" label="最近文档" expanded={menu === 'recent'} disabled={!recentPages.length}
           click={() => setMenu(menu === 'recent' ? '' : 'recent')} />
-        <Tool name="today" label="今日速记" hint="今日速记 · 打开今天的每日计划" disabled={busy} click={today} />
-        <TaskEntry open={() => manage('tasks')} />
-        <Tool name="import" label="导入文件" click={() => manage('exchange')} />
-        <Tool name="newPage" label="新建页面" click={() => manage('new')} />
+        <Tool name="today" label="今日速记" hint="今日速记 · 打开今天的每日计划" disabled={busy || protectedMode} click={today} />
+        {!protectedMode && <TaskEntry open={() => manage('tasks')} />}
+        <Tool name="import" disabled={protectedMode} label="导入文件" click={() => manage('exchange')} />
+        <Tool name="newPage" disabled={protectedMode} label="新建页面" click={() => manage('new')} />
         {menu === 'recent' && (
           <div className="ws-recents ws-menu">
             <h2>最近文档</h2>
@@ -406,7 +412,7 @@ export default function Sidebar({
           <Icon name="help" size={19} />
           帮助
         </button>
-        <button onClick={() => manage('trash')}>
+        <button disabled={protectedMode} onClick={() => manage('trash')}>
           <Icon name="trash" size={20} />
           回收站
         </button>

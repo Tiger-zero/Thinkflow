@@ -33,6 +33,9 @@ func (a *App) dailySettings(w http.ResponseWriter, r *http.Request) error {
 			if err := lockTree(ctx, tx, owner); err != nil {
 				return err
 			}
+			if err := checkWorkspace(r, tx); err != nil {
+				return err
+			}
 			for _, id := range []*string{prefs.ParentID, prefs.TemplateID} {
 				if id == nil {
 					continue
@@ -62,7 +65,7 @@ func (a *App) dailySettings(w http.ResponseWriter, r *http.Request) error {
 }
 
 // Called only when the date is still vacant, under lockTree.
-func dailyDefaults(ctx context.Context, tx pgx.Tx, owner string, fallback document) (*string, document, error) {
+func dailyDefaults(ctx context.Context, tx pgx.Tx, owner string, fallback document, origin string) (*string, document, error) {
 	var prefs dailyPreferences
 	var raw json.RawMessage
 	err := tx.QueryRow(ctx, `SELECT parent.id,source.id,COALESCE(d.pending,v.doc)`+dailySources+`
@@ -72,7 +75,7 @@ func dailyDefaults(ctx context.Context, tx pgx.Tx, owner string, fallback docume
 	if err != nil || prefs.TemplateID == nil {
 		return prefs.ParentID, fallback, err
 	}
-	doc, err := cloneTemplateDoc(raw, *prefs.TemplateID)
+	doc, err := cloneTemplateDoc(raw, *prefs.TemplateID, origin)
 	return prefs.ParentID, doc, err
 }
 

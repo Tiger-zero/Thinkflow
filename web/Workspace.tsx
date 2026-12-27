@@ -19,18 +19,23 @@ import BackupNotice from './BackupNotice'
 import { Tool } from './Controls'
 import CommandHelp from './CommandHelp'
 import { commentSelection } from './commentAnchor'
-import { dailyDoc, DailySettings, TemplatePicker, templateDoc } from './Templates'
-import { canDismissTemplate, submitTemplate, type TemplateAttempt, type TemplateSelection } from './templateRequest'
+import { DailySettings, TemplatePicker } from './Templates'
+import { CreationNotice, SourceActions, TimeZone } from './pages/PageActions'
+import { usePageCreation } from './pages/usePageCreation'
+import { copyTitle } from './pages/creation'
+import { useToday } from './pages/useToday'
+import { canDismissTemplate, type TemplateAttempt } from './templateRequest'
 import Dialog, { type Modal } from './Dialog'
 import { feature } from './feature'
-import { useQuietTools, useReadingDrawer } from './reading'
+import { ReadingProtection, useProtectionPreference, useQuietTools, useReadingDrawer } from './reading'
 import Sidebar, { type SidebarHandle } from './Sidebar'
 import Search, { plain, selectedText } from './Search'
+import Backlinks from './Backlinks'
 import ReferencePane, { type Reference } from './ReferencePane'
 import './knowledge.css'
 import {
   api,
-  copyDoc,
+  scopeHeaders,
   read,
   store,
   Writer,
@@ -58,6 +63,7 @@ const VersionPreview = feature('版本预览', () => import('./VersionPreview'))
 const Retention = feature('历史版本保留', () => import('./Retention'))
 const Backups = feature('备份与恢复', () => import('./Backups'))
 const PageGraph = feature('页面关系图', () => import('./PageGraph'))
+const ShareManager = feature('只读分享', () => import('./sharing/ShareManager'))
 const SharePanel = feature('分享与协作', () => import('./SharePanel'))
 
 type DraftList = { owner: Writer; requestId: number; items: Draft[]; failed?: boolean }
@@ -76,12 +82,6 @@ function readIds(key: string) {
     return []
   }
 }
-async function upload(file: File) {
-  const data = new FormData()
-  data.append('file', file)
-  return api('assets', 'POST', data)
-}
-
 const noWriter = () => () => {}
 
 function SaveStatus({ writer, hasDrafts }: { writer: Writer; hasDrafts: boolean }) {
@@ -183,6 +183,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
   const [reference, setReference] = useState<Reference>()
   const [jump, setJump] = useState<{ id: string; seq: number }>()
   const [mobileRead, setMobileRead] = useState(() => matchMedia('(max-width: 760px)').matches)
+  const {locked: protectedMode, toggle: toggleProtection} = useProtectionPreference(user.id)
   const writers = useRef(new Map<string, Writer>()),
     activeRef = useRef<Writer | undefined>(undefined),
     request = useRef(0),
@@ -190,10 +191,10 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
   const drafts = draftList && draftList.owner === active ? draftList.items : []
   const [interrupted, recoverChild] = useState<TemplateAttempt>()
   useLayoutEffect(() => {
-    if (!interrupted || modal || expired) return
+    if (!interrupted || modal || expired || protectedMode) return
     setModal({ type: 'new', parentId: interrupted.body.parentId ?? undefined, attempt: interrupted, interruptedChild: true })
     recoverChild(undefined)
-  }, [interrupted, modal, expired])
+  }, [interrupted, modal, expired, protectedMode])
   const activeEditor = useRef<import('@tiptap/core').Editor | null>(null)
   const sidebarRef = useRef<SidebarHandle>(null)
   const workspaceRef = useRef<HTMLDivElement>(null)
@@ -238,7 +239,13 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     scrollAnchor.current = null
     const frame = anchor?.element.closest('.ws-document')
     if (anchor && frame) frame.scrollTop += anchor.element.getBoundingClientRect().top - anchor.top
-  }, [leftClosed, desktopOutline, focus, wide, font, reference])
+  }, [leftClosed, desktopOutline, focus, wide, font, reference, protectedMode])
+
+  function changeProtection() {
+    rememberReadingPosition()
+    setMenu('')
+    toggleProtection()
+  }
 
   const actionable = useCallback(async (fn: () => Promise<void>) => {
     if (busy) return
@@ -263,10 +270,11 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
   }
   const manage = useCallback((type: Modal['type'], page?: Page, parentId?: string) => {
     setMenu('')
+    if (protectedMode && !['help','search','graph','backlinks','history','compare','recover','settings','logout','exchange'].includes(type)) return
     setModal({ type, page, parentId, query: type === 'search' ? selectedText() : undefined,
       ...(type === 'share' ? commentSelection('.ws-document') : {}) })
     setError('')
-  }, [])
+  }, [protectedMode])
   const showGraph = useCallback(() => manage('graph'), [manage])
   const stack=useRef<Reference[]>([])
   const lastRef=useRef<Reference|undefined>(undefined)
@@ -633,36 +641,21 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     addEventListener('pointerdown', handler)
     return () => removeEventListener('pointerdown', handler)
   }, [menu])
-  async function createPage(title: string, doc?: Doc, parentId?: string, key?: string) {
-    const page = await api<{ id: string }>('pages', 'POST', { title, key, parentId: parentId || null, ...(doc ? { doc } : {}) })
-    await pagesList()
-    return page.id
-  }
-  async function copyTemplate(selection: TemplateSelection, parentId?: string) {
-    const id = await submitTemplate(user, parentId ?? null, selection)
-    const all = await pagesList()
-    if (!all.some(page => page.id === id && !page.deletedAt))
-      throw new Error('页面已创建，目录尚未更新。请重试打开页面。')
-    return id
-  }
+  const sourceRef = useRef<Snapshot | undefined>(undefined)
+  const scope = { userId: user.id, instanceId: user.instanceId ?? active?.page.instanceId ?? '' }
+  const creation = usePageCreation(user, scope.instanceId, pagesList)
+  const calendar = useToday(scope, pages, modal?.type === 'settings')
   function openToday() {
+    if (protectedMode) return
     setMenu('')
     setMobileNav(false)
     void actionable(async () => {
-      if (!navigator.onLine) throw new Error('今日速记需要联网确认日期页。离线时可从页面树打开已访问的笔记。')
-      const now = new Date()
-      const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, '0')).join('-')
       const before = request.current
-      const page = await api<Page>('pages/today', 'POST', { date, doc: dailyDoc() })
-      await pagesList()
+      const {id, offline} = await calendar.today()
+      if (!offline) await pagesList().catch(() => {})
       // Do not override a more recent navigation while the NAS was responding.
-      if (before === request.current) await open(page.id)
+      if (before === request.current) await open(id)
     })
-  }
-  async function create(title: string, doc?: Doc, parentId?: string) {
-    const id = await createPage(title, doc, parentId)
-    close()
-    await open(id)
   }
   async function formSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
@@ -672,12 +665,9 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     await actionable(async () => {
       if (modal?.type === 'new') {
         if (!modal.attempt && !title) throw new Error('请输入页面名称')
-        if (!modal.attempt && form.get('template') !== 'page') {
-          await create(title, templateDoc(form), modal.parentId)
-          return
-        }
-        const createdId = await copyTemplate({
-          title, form, attempt: modal.attempt, remember: attempt => setModal({ ...modal, attempt }),
+        const createdId = await creation.create({
+          title, form, preview: sourceRef.current, attempt: modal.attempt,
+          remember: attempt => setModal({ ...modal, attempt }),
         }, modal.parentId)
         if (await open(createdId)) close()
         return
@@ -803,14 +793,18 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
       return
     }
     const navigation = request.current
-    const id = await createPage(draft.title + '（找回的草稿）', copyDoc(draft.doc, source))
+    const id = await creation.create({
+      title: copyTitle(draft.title, '（找回的草稿）'), doc: draftList.owner.copyDraft(location.origin, draft),
+    })
     if (navigation !== request.current || activeRef.current !== draftList.owner) return
     close()
     await open(id)
   }
   async function saveConflictCopy(w: Writer) {
     const seq = w.seq, navigation = request.current
-    const copyId = await createPage(w.page.title + '（草稿副本）', copyDoc(w.doc, w.page.id), w.page.parentId || undefined)
+    const copyId = await creation.create({
+      title: copyTitle(w.page.title, '（草稿副本）'), doc: w.copyDraft(location.origin),
+    }, w.page.parentId)
     if (navigation !== request.current || activeRef.current !== w) return
     close()
     // The source stays editable during both the POST and the subsequent read.
@@ -863,6 +857,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
   const titleOf: Record<Modal['type'], string> = {
     help: '快捷输入帮助',
     share: '分享与协作',
+    namedShare: '只读分享',
     new: '新建页面',
     rename: '重命名页面',
     move: '移动页面',
@@ -870,6 +865,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     trash: '回收站',
     search: '搜索工作区',
     graph: '页面关系图',
+    backlinks: modal?.blockId ? '块反向引用' : '页面反向引用',
     history: '版本历史',
     retention: '历史版本保留',
     backups: '备份与恢复',
@@ -879,7 +875,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     recover: '找回其他草稿',
     settings: '工作区设置',
     logout: '退出登录',
-    exchange: '导入与导出',
+    exchange: protectedMode ? '导出文档' : '导入与导出',
   }
   // Recheck at action time as well. A background PUT can fail or recover
   // while the user is reading a dialog about a different page.
@@ -910,7 +906,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
   const parents = current ? ancestors(current) : []
   const parent = parents.at(-1)
   return (
-    <div
+    <ReadingProtection value={protectedMode}><div
       ref={workspaceRef}
       data-type-size={font}
       data-blocks={showBlocks || undefined}
@@ -981,7 +977,9 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
           </nav>
           {active && !active.page.live && <SaveStatus writer={active} hasDrafts={drafts.length > 0} />}
           <div className="ws-top-tools">
-            {current && unresolved > 0 && <button className="ws-icon" title={unresolved+' 条未解决评论'}
+            {protectedMode && <button className="ws-protected" aria-label="退出阅读保护" title="退出阅读保护"
+              onClick={changeProtection}><Icon name="eye" /><span>阅读保护</span></button>}
+            {!protectedMode && current && unresolved > 0 && <button className="ws-icon" title={unresolved+' 条未解决评论'}
               aria-label={unresolved+' 条未解决评论'} onMouseDown={e => e.preventDefault()}
               onClick={() => setModal({type:'share', page:current, discussion:true, ...commentSelection('.ws-document')})}>
               <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -992,11 +990,11 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
             <Tool name="search" label="搜索" click={() => manage('search')} />
             {active && !mobileRead && (
               <>
-                <Tool name="pin" label={pinned ? '取消固定编辑工具栏' : '固定编辑工具栏'} pressed={pinned}
+                {!protectedMode && <Tool name="pin" label={pinned ? '取消固定编辑工具栏' : '固定编辑工具栏'} pressed={pinned}
                   click={() => {
                     setPinned(!pinned)
                     localStorage.setItem('thinkflow-toolbar', String(!pinned))
-                  }} />
+                  }} />}
                 <Tool name="history" label="版本历史" click={() => manage('history')} />
               </>
             )}
@@ -1016,17 +1014,33 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
               <Tool name="more" label="更多操作" expanded={menu === 'top'} click={() => setMenu(menu === 'top' ? '' : 'top')} />
               {menu === 'top' && (
                 <div className="ws-menu">
-                  <button onClick={() => manage('new')}><Icon name="plus" />新建页面</button>
-                  <button disabled={busy} onClick={openToday}><Icon name="today" />今日速记</button>
+                  {!protectedMode && <>
+                    <button onClick={changeProtection} title="仅在本机保护当前账号的所有页面，不改变分享权限"><Icon name="eye" />开启阅读保护</button>
+                    <button onClick={() => manage('new')}><Icon name="plus" />新建页面</button>
+                    <button disabled={busy} onClick={openToday}><Icon name="today" />今日速记</button>
+                    <button onClick={() => manage('namedShare', current)}><Icon name="eye" />只读分享</button>
+                  </>}
                   {current && (
                     <>
-                      <button onMouseDown={e => e.preventDefault()} onClick={() => manage('share', current)}><Icon name="share" />分享与协作</button>
+                      {!protectedMode && <button onMouseDown={e => e.preventDefault()} onClick={() => manage('share', current)}><Icon name="share" />分享与协作</button>}
                       {active && <button onClick={()=>showDocument('mindmap')}><Icon name="branches" />大纲思维导图</button>}
                       <button onClick={showGraph}><Icon name="branches" />页面关系图</button>
-                      <button onClick={() => manage('rename', current)}><Icon name="newPage" />重命名</button>
+                      <button onClick={()=>manage('backlinks',current)}><Icon name="branches" />反向引用</button>
+                      {!protectedMode && <>
+                        <SourceActions page={current} busy={busy}
+                          copy={() => manage('new', current, current.parentId ?? undefined)}
+                          toggle={() => {
+                            setMenu('')
+                            void actionable(async () => {
+                              await api('pages/' + current.id, 'PATCH', {isTemplate: !current.isTemplate}, undefined, scopeHeaders(scope))
+                              await pagesList()
+                            })
+                          }}/>
+                        <button onClick={() => manage('rename', current)}><Icon name="newPage" />重命名</button>
+                      </>}
                       {mobileRead && <button onClick={() => manage('history')}><Icon name="history" />版本历史</button>}
                       {active && <button onClick={()=>showDocument('present')} title="演示模式 · Ctrl / ⌘ + Shift + Y"><Icon name="present" />演示模式</button>}
-                      <button onClick={() => manage('exchange')}><Icon name="exchange" />导入与导出</button>
+                      <button onClick={() => manage('exchange')}><Icon name="exchange" />{titleOf.exchange}</button>
                     </>
                   )}
                   <button
@@ -1052,12 +1066,19 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
             <Tool name="close" label="关闭提示" click={() => setError('')} />
           </div>
         )}
+        {!modal && creation.pending.map(item => <CreationNotice key={item.body.key} item={item} disabled={busy || protectedMode}
+          retry={() => void actionable(async () => {
+            const before = request.current
+            const id = await creation.retry(item)
+            if (before === request.current) await open(id)
+          })}
+          dismiss={() => void actionable(() => creation.dismiss(item))}/>)}
         {endangered && <div className="ws-notice" role="alert">
           「{endangered.page.title}」有未保存的修改，请返回下载草稿或重试。
           <button onClick={() => returnToDraft(endangered)}>返回处理</button>
         </div>}
         {cacheWarning && <div className="ws-notice" role="alert">无法保存访问限制。当前会话已停用该页离线副本，请检查浏览器存储空间。</div>}
-        {!online && !active?.page.live && <div className="ws-notice">离线模式 · 可继续编辑已访问的页面</div>}
+        {!online && !active?.page.live && <div className="ws-notice">离线模式 · 可继续{protectedMode || mobileRead ? '阅读' : '编辑'}已访问的页面</div>}
         {active?.room?.lost && <div className="ws-notice" role="alert">
           实时协作已变更。{active.room.dirty && <>本窗口有未同步的修改。<button onClick={downloadDraft}>下载草稿</button></>}
           <button disabled={loading} onClick={() => void open(active.page.id, undefined, 'replace', {refresh:true})}>重新载入</button>
@@ -1071,7 +1092,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
               canSwitch: () => !active.dirty && !active.saving && active.version === revision})
           }}>查看更新</button>
         </div>}
-        {active && !active.page.live && <SaveAlerts writer={active} busy={busy} downloadDraft={downloadDraft}
+        {active && !active.page.live && <SaveAlerts writer={active} busy={busy || protectedMode} downloadDraft={downloadDraft}
           compare={() => manage('compare')} saveCopy={() => actionable(() => saveConflictCopy(active))} />}
         {draftList?.failed && draftList.owner === active && (
           <div className="ws-notice" role="alert">
@@ -1094,26 +1115,26 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
               pages={livePages}
               onHelp={showHelp}
               recoverChild={recoverChild}
-              createChild={child => 'form' in child
-                ? copyTemplate(child, active.page.id)
-                : createPage(child.title, child.doc, active.page.id, child.key)}
+              createChild={child => creation.create(child, active.page.id)}
               openTool={tool=>tool==='mindmap' || tool==='present' ? showDocument(tool) : manage(tool)}
               subpages={subpages}
               onOpenPage={open}
               content={active.initial}
               onReference={showReference}
               onGraph={showGraph}
+              recent={recent} ancestors={ancestors}
+              onBacklinks={blockId=>{setError('');setModal({type:'backlinks',page:current,blockId})}}
               desktopOutline={desktopOutline && !reference}
               outlineDrawerOpen={outlineDrawerOpen}
               onCloseOutline={closeOutline}
               initialOutline={active.initialOutline}
               onRoom={active.page.live ? active.observeRoom : undefined}
               onChange={active.editBlocks}
-              onUpload={upload}
-              readOnly={mobileRead || restoring === active || active.paused}
+              sessionId={active.session} instanceId={active.conflict ? undefined : active.baseInstanceId}
+              readOnly={protectedMode || mobileRead || restoring === active || active.paused}
               jump={jump}
             />
-            {unresolved>0 && <CommentBubbles key={active.page.id} role={{pageId:active.page.id}} total={unresolved}
+            {!protectedMode && unresolved>0 && <CommentBubbles key={active.page.id} role={{pageId:active.page.id}} total={unresolved}
               open={blockId=>setModal({type:'share',page:active.page,discussion:true,blockId})}/>}
           </main>
         ) : reloadId && !loading ? (
@@ -1127,19 +1148,21 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
           <main className="ws-empty">
             <img className="ws-writing" src={writing} alt="" />
             <h1>我的文档</h1>
-            <p>新建一个页面，开始写第一章。</p>
-            <button className="ws-primary" onClick={() => manage('new')}>
-              <Icon name="plus" />新建页面
-            </button>
-            <button className="ws-import" onClick={() => manage('exchange')}>
-              <Icon name="import" size={16} />导入 Markdown 或图文包
-            </button>
+            {!protectedMode && <>
+              <p>新建一个页面，开始写第一章。</p>
+              <button className="ws-primary" onClick={() => manage('new')}>
+                <Icon name="plus" />新建页面
+              </button>
+              <button className="ws-import" onClick={() => manage('exchange')}>
+                <Icon name="import" size={16} />导入 Markdown 或图文包
+              </button>
+            </>}
           </main>
         ) : (
           <p className="ws-loading">正在读取页面…</p>
         )}
       </div>
-      {mobileRead && <QuickNote user={user.id} blocked={id=>{
+      {mobileRead && !protectedMode && <QuickNote scope={scope} blocked={id=>{
         const w=writers.current.get(id)
         return !!(w?.dirty || w?.saving || w?.room?.dirty)
       }} refresh={async id=>{
@@ -1155,7 +1178,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
         swap={active&&reference.id!==active.page.id&&!reference.file&&!mobileRead?swap:undefined}
         mobile={mobileRead} close={closeReference} onOpen={open} onReference={showReference}/>}
       {modal && (
-        <Dialog key={modal.type} title={titleOf[modal.type]} close={dismiss}>
+        <Dialog key={modal.type} title={modal.type === 'new' && modal.page ? '创建页面副本' : titleOf[modal.type]} close={dismiss}>
           {error && (
             <p role="alert" className="ws-notice">
               {error}
@@ -1175,7 +1198,8 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
                     maxLength={300}
                     name="title"
                     disabled={modal.type === 'new' && (busy || !!modal.attempt)}
-                    defaultValue={modal.attempt?.body.title ?? modal.page?.title}
+                    defaultValue={modal.attempt?.body.title ?? (modal.type === 'new' && modal.page
+                      ? copyTitle(modal.page.title) : modal.page?.title)}
                     autoFocus
                     placeholder="输入页面名称"
                   />
@@ -1183,7 +1207,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
               )}
               {modal.interruptedChild ? (
                 <p className="ws-template-note">父页已切换。继续会核对原请求并打开子页，不再向原文插入链接。</p>
-              ) : modal.type === 'new' && <TemplatePicker pages={livePages} ancestors={ancestors} disabled={busy || !!modal.attempt} />}
+              ) : modal.type === 'new' && <TemplatePicker sourceRef={sourceRef} copy={modal.page} pages={livePages} ancestors={ancestors} disabled={busy || !!modal.attempt} />}
               {modal.attempt?.createdId && !busy && (
                 <small className="ws-template-note">页面已创建，重试只会刷新目录并打开页面。</small>
               )}
@@ -1217,12 +1241,13 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
                 </button>
                 <button className={modal.type === 'delete' ? 'ws-primary ws-destructive' : 'ws-primary'} disabled={busy || blocking.length > 0}>
                   {modal.attempt ? (modal.attempt.createdId ? '重新打开' : '重试创建') :
-                    modal.type === 'delete' ? '移到回收站' : modal.type === 'new' ? '创建' : '确定'}
+                    modal.type === 'delete' ? '移到回收站' : modal.type === 'new' ? (modal.page ? '创建副本' : '创建') : '确定'}
                 </button>
               </footer>
             </form>
           )}
           {modal.type === 'help' && <CommandHelp />}
+          {modal.type === 'namedShare' && <ShareManager userId={user.id} instanceId={active?.page.instanceId ?? user.instanceId} page={modal.page}/>}
           {modal.type === 'share' && modal.page && active && <SharePanel key={modal.page.id}
             pageId={modal.page.id} title={modal.page.title} quote={modal.query} blockId={modal.blockId}
             discussion={modal.discussion} onLocate={id => { close(); setJump({id, seq:performance.now()}) }}
@@ -1230,6 +1255,9 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
             unsaved={active.dirty || active.saving || !!active.room?.dirty}/>}
           {modal.type==='trash'&&<Trash pages={pages} refresh={pagesList}/>}
           {modal.type === 'graph' && current && <PageGraph id={current.id} onOpen={id => {close(); void open(id)}}/>}
+          {modal.type === 'backlinks' && modal.page && <Backlinks id={modal.page.id} blockId={modal.blockId}
+            pages={livePages} onOpen={(id,block)=>{close(); void open(id,block)}}
+            onReference={(id,block)=>{close();showReference(id,block)}} onGraph={showGraph}/>}
           {modal.type === 'search' && (
             <Search currentId={current?.id} initialQuery={modal.query || ''} userId={user.id} pages={livePages} recent={recent} ancestors={ancestors}
               onReference={(id,block) => {close(); showReference(id,block)}}
@@ -1239,9 +1267,10 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
               }} />
           )}
           {modal.type === 'history' && active && (
-            <VersionHistory key={active.page.id + '/' + active.version} pageId={active.page.id} version={active.version}
-              live={active.page.live} unsaved={active.dirty || active.saving || active.paused || !!active.room?.dirty}
-              busy={busy} editor={activeEditor.current} close={close} onSettings={() => manage('retention')}
+            <VersionHistory key={active.initialKey + '/' + active.version} writer={active}
+              readOnly={mobileRead || loading || restoring === active || active.paused}
+              busy={busy} editorRef={activeEditor} close={close} onSettings={() => manage('retention')}
+              onParagraphRestored={id => { close(); setJump({id, seq:performance.now()}) }}
               onRestore={(version, key) => actionable(() => restoreVersion(active, version, key))}
             />
           )}
@@ -1254,11 +1283,11 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
                 </div>
                 <div>
                   <h3>服务器 v{active.conflict.version}</h3>
-                  <p>在下方编辑服务器正文，可从本机草稿复制需要保留的内容。</p>
+                  {!protectedMode && <p>在下方编辑服务器正文，可从本机草稿复制需要保留的内容。</p>}
                   <VersionPreview
                     key={active.conflict.version}
                     doc={active.conflict.doc}
-                    onMerge={doc => { active.applyMerge(doc); close() }}
+                    onMerge={protectedMode ? undefined : doc => { active.applyMerge(doc); close() }}
                   />
                 </div>
               </div>
@@ -1266,7 +1295,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
                 <button onClick={downloadDraft}>下载本机草稿</button>
                 <button
                   className="ws-primary"
-                  disabled={busy}
+                  disabled={busy || protectedMode}
                   onClick={() => actionable(() => saveConflictCopy(active))}
                 >
                   将草稿另存为新页
@@ -1283,13 +1312,13 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
                     <small>{plain(d.doc).slice(-160)}</small>
                   </span>
                   <button
-                    disabled={loading || busy || active.dirty || active.saving || active.page.live || active.paused}
+                    disabled={protectedMode || loading || busy || active.dirty || active.saving || active.page.live || active.paused}
                     onClick={() => actionable(() => recoverDraft(d, 'resume'))}
                   >
                     在原页继续编辑
                   </button>
                   <button
-                    disabled={loading || busy}
+                    disabled={protectedMode || loading || busy}
                     onClick={() => actionable(() => recoverDraft(d, 'copy'))}
                   >
                     另存为新页
@@ -1300,7 +1329,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
           )}
           {modal.type === 'retention' && <Retention />}
           {modal.type === 'backups' && <Backups />}
-          {modal.type === 'daily' && <DailySettings pages={livePages} ancestors={ancestors} close={close} />}
+          {modal.type === 'daily' && <DailySettings scope={scope} pages={livePages} ancestors={ancestors} close={close} />}
           {modal.type === 'tasks' && <Tasks userId={user.id} active={active} editor={activeEditor}
             writer={id => writers.current.get(id)} onOpen={(id,block) => { close(); void open(id,block) }} />}
           {modal.type === 'settings' && (
@@ -1345,15 +1374,18 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
                 <span>专注模式快捷键</span>
                 <kbd>F8</kbd>
               </div>
-              <button className="ws-retention-link" onClick={() => manage('daily')}>
-                <Icon name="today" />今日速记设置<Icon name="chev" size={15} />
-              </button>
-              <button className="ws-retention-link" onClick={() => manage('retention')}>
-                <Icon name="history" />历史版本保留<Icon name="chev" size={15} />
-              </button>
-              <button className="ws-retention-link" onClick={() => manage('backups')}>
-                <Icon name="saved" />备份与恢复<Icon name="chev" size={15} />
-              </button>
+              {!protectedMode && <>
+                <TimeZone zone={calendar.zone} disabled={busy} change={zone => void actionable(() => calendar.changeZone(zone))}/>
+                <button className="ws-retention-link" onClick={() => manage('daily')}>
+                  <Icon name="today" />今日速记设置<Icon name="chev" size={15} />
+                </button>
+                <button className="ws-retention-link" onClick={() => manage('retention')}>
+                  <Icon name="history" />历史版本保留<Icon name="chev" size={15} />
+                </button>
+                <button className="ws-retention-link" onClick={() => manage('backups')}>
+                  <Icon name="saved" />备份与恢复<Icon name="chev" size={15} />
+                </button>
+              </>}
               <button onClick={() => manage('logout')}>退出登录</button>
             </div>
           )}
@@ -1387,11 +1419,18 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
               pageId={active?.page.id}
               doc={active?.room?.currentDoc() ?? active?.doc}
               title={active?.page.title || '我的文档'}
-              onImport={(doc, title) => create(title, doc)}
+              scope={scope}
+              onImport={protectedMode ? undefined : async (doc, title, zipKey) => {
+                const before = request.current
+                const id = await creation.create({doc, title, zipKey})
+                if (before !== request.current) return
+                close()
+                await open(id)
+              }}
             />
           )}
         </Dialog>
       )}
-    </div>
+    </div></ReadingProtection>
   )
 }

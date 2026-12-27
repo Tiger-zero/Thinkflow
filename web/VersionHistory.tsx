@@ -1,33 +1,44 @@
+import { useReadingProtection } from './reading'
 import { HistoryExtract } from './HistoryExtract'
 import type {Editor} from '@tiptap/core'
-import { useEffect, useState } from 'react'
-import { api, uuid, type Doc } from './data'
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { api, uuid, type Doc, type Writer } from './data'
+import { paragraphChanges, restoreParagraph, type ParagraphChange } from './editor/paragraphHistory'
 import { Icon } from './icons'
+import ParagraphCompare from './ParagraphCompare'
 import VersionPreview from './VersionPreview'
 
 type Entry = { version: number; createdAt: string; pinned: boolean; guest?: boolean }
 type Props = {
-  editor:Editor|null; close:()=>void
-  pageId: string
-  version: number
-  unsaved: boolean
-  live?: boolean
+  writer: Writer
+  editorRef: RefObject<Editor | null>
+  close: () => void
+  readOnly: boolean
   busy: boolean
   onSettings: () => void
   onRestore: (version: number, key: string) => Promise<void>
+  onParagraphRestored: (id: string) => void
 }
 
 const batch = 50
 const errorText = (e: unknown) => e instanceof TypeError ? '无法连接服务器，请检查网络后重试。' : String(e)
 
-export default function VersionHistory({ editor,close,pageId, version, unsaved, live, busy, onSettings, onRestore }: Props) {
+export default function VersionHistory({ writer, editorRef, close, readOnly, busy, onSettings, onRestore, onParagraphRestored }: Props) {
+  const protectedMode = useReadingProtection()
+  const { version, page: { id: pageId, live } } = writer
+  const unsaved = writer.dirty || writer.saving || writer.paused || !!writer.room?.dirty
   const [entries, setEntries] = useState<Entry[]>([])
   const [more, setMore] = useState(false)
   const [pending, setPending] = useState(true)
   const [error, setError] = useState('')
   const [preview, setPreview] = useState<{ version: number; doc: Doc; key: string }>()
+  const [review, setReview] = useState<{changes: ParagraphChange[]; seq: number}>()
+  const confirmation = useRef<AbortController | null>(null)
   const path = 'pages/' + pageId + '/history'
   const disabled = busy || pending
+  const blockReplacement = disabled || readOnly || protectedMode || live || unsaved || !!writer.room || !!writer.conflict
+
+  useLayoutEffect(() => () => confirmation.current?.abort(), [writer, live, readOnly, protectedMode])
 
   useEffect(() => {
     let live = true
@@ -49,7 +60,7 @@ export default function VersionHistory({ editor,close,pageId, version, unsaved, 
     try {
       await action()
     } catch (e) {
-      setError(errorText(e))
+      if (!(e instanceof DOMException && e.name === 'AbortError')) setError(errorText(e))
     } finally {
       setPending(false)
     }
@@ -64,6 +75,7 @@ export default function VersionHistory({ editor,close,pageId, version, unsaved, 
   }
 
   function togglePin(entry: Entry) {
+    if (protectedMode) return
     void perform(async () => {
       const pinned = !entry.pinned
       await api(path + '/' + entry.version, 'PATCH', { pinned })
@@ -79,11 +91,47 @@ export default function VersionHistory({ editor,close,pageId, version, unsaved, 
     })
   }
 
+  function compare() {
+    if (!preview || blockReplacement) return
+    const editor = editorRef.current
+    if (!editor?.isEditable || editor.isDestroyed) return setError('编辑器尚未就绪，请稍后重试。')
+    setError('')
+    setReview({ changes: paragraphChanges(editor.state.doc, preview.doc), seq: writer.seq })
+  }
+
+  function confirm(change: ParagraphChange) {
+    if (!review || !preview || blockReplacement) return
+    void perform(async () => {
+      const controller = new AbortController()
+      confirmation.current = controller
+      const fresh = await api<{version: number; doc: Doc}>(path + '/' + preview.version, 'GET', undefined, controller.signal)
+      if (fresh.version !== preview.version) throw new Error('历史版本已变化，请重新选择。')
+      // Another window can start a draft or enable live editing during the read.
+      const others = await writer.others()
+      if (controller.signal.aborted) return
+      if (writer.dirty || writer.saving || writer.pending || writer.conflict || others.length)
+        throw new Error('请先处理此页的未同步草稿，再重新对照。')
+      const editor = editorRef.current
+      if (!editor || editor.isDestroyed || writer.seq !== review.seq || writer.version !== version ||
+          writer.paused || writer.page.live || writer.room)
+        throw new Error('正文或编辑状态已变化，请重新对照。')
+      restoreParagraph(editor, change, fresh.doc)
+      onParagraphRestored(change.current.attrs.id)
+    })
+  }
+
+  if (review && preview) return <div className="ws-history">
+    {error && <p className="ws-notice" role="alert">{error}</p>}
+    <ParagraphCompare version={preview.version} changes={review.changes} pending={pending}
+      disabled={blockReplacement}
+      onBack={() => { setReview(undefined); setError('') }} onConfirm={confirm} />
+  </div>
+
   return (
     <div className="ws-history">
       <div className="ws-history-intro">
-        <span>标记为重要的版本将永久保留。</span>
-        <button disabled={disabled} onClick={onSettings}>保留设置</button>
+        <span>{protectedMode ? '阅读保护期间可以预览版本和复制文字。' : '标记为重要的版本将永久保留。'}</span>
+        <button disabled={disabled || protectedMode} onClick={onSettings}>保留设置</button>
       </div>
       {error && <p className="ws-notice" role="alert">{error}</p>}
       {pending && !entries.length && <p role="status">正在读取历史版本…</p>}
@@ -97,7 +145,7 @@ export default function VersionHistory({ editor,close,pageId, version, unsaved, 
                 {v.guest && <small>匿名访客</small>}
                 {v.version === version && <small>当前</small>}
               </button>
-              <button className="ws-icon" aria-label={pinLabel} title={pinLabel} disabled={disabled}
+              <button className="ws-icon" aria-label={pinLabel} title={pinLabel} disabled={disabled || protectedMode}
                 aria-pressed={v.pinned} onClick={() => togglePin(v)}>
                 <Icon name="pin" />
               </button>
@@ -109,10 +157,12 @@ export default function VersionHistory({ editor,close,pageId, version, unsaved, 
       {preview && (
         <>
           <VersionPreview key={preview.version} doc={preview.doc} />
-          <HistoryExtract key={preview.version} doc={preview.doc} editor={editor} close={close}/>
+          <HistoryExtract key={'extract-' + preview.version} doc={preview.doc} pageId={pageId} editor={editorRef.current} close={close}/>
           <footer>
             {unsaved && <small>{live ? '请等待实时同步完成。' : '请先处理未同步草稿。'}</small>}
-            <button disabled={disabled || unsaved} onClick={() => {
+            {!live && !writer.room && preview.version !== version &&
+              <button disabled={blockReplacement} onClick={compare}>取回一段</button>}
+            <button disabled={disabled || unsaved || protectedMode} onClick={() => {
               if (!live || window.confirm('恢复将替换所有协作者正在编辑的正文，未同步的修改可能丢失。确认恢复为新版？'))
                 void onRestore(preview.version, preview.key)
             }}>

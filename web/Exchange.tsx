@@ -1,20 +1,14 @@
 import {useEffect, useMemo, useRef, useState} from 'react'
 import {readMarkdown, textOf, type DocNode} from './markdown'
-import {branch, treeHTML, treePackage, type TreeReader, checkDoc, importPackage, makePackage, MAX_PACKAGE, openPackage, pageMarkdown, type ImportPackage} from './portable'
-import {api, type Page, type Snapshot} from './data'
+import {branch, treeHTML, treePackage, type TreeReader, checkDoc, makePackage, MAX_PACKAGE, openPackage, pageMarkdown, type ImportPackage} from './portable'
+import {download} from './assets'
+import {preparePackage} from './packageImport'
+import {api, type Page, type Snapshot, type SiteScope, type Doc} from './data'
 import './exchange.css'
 
-type Props = {saved?:boolean,pages?: Page[],doc?:DocNode,title:string,pageId?:string,onImport:(doc:any,title:string)=>Promise<void>}
-type Preview = {doc:DocNode,title:string,warnings:string[],pkg?:ImportPackage}
+type Props = {saved?:boolean,pages?: Page[],doc?:DocNode,title:string,pageId?:string,scope?:SiteScope,onImport?:(doc:Doc,title:string,zipKey?:string)=>Promise<void>}
+type Preview = {doc:Doc,title:string,warnings:string[],pkg?:ImportPackage,scope?:SiteScope}
 
-function download(data:BlobPart, mime:string, filename:string) {
-  const url=URL.createObjectURL(data instanceof Blob ? data : new Blob([data],{type:mime}))
-  const a=document.createElement('a')
-  a.href=url
-  a.download=filename
-  a.click()
-  setTimeout(()=>URL.revokeObjectURL(url),30000)
-}
 const message=(error:unknown)=>error instanceof Error ? error.message : '文件处理失败，请重试。'
 function nameFromHeader(header:string|null) {
   const part=header?.match(/filename\*=UTF-8''([^;]+)/i)
@@ -46,7 +40,7 @@ async function requestTree(body:Blob,signal:AbortSignal) {
   return zip
 }
 
-export default function Exchange({saved=false,pages=[],doc,title,pageId,onImport}: Props) {
+export default function Exchange({saved=false,pages=[],doc,title,pageId,onImport,scope}: Props) {
   const tree=useMemo(()=>branch(pageId || '',pages),[pageId,pages])
   const [selected,setSelected]=useState(new Set<string>())
   const picker=useRef<HTMLInputElement>(null)
@@ -126,7 +120,7 @@ export default function Exchange({saved=false,pages=[],doc,title,pageId,onImport
       if(file.size>MAX_PACKAGE) throw Error('文件超过 128 MiB。')
       if(/\.zip$/i.test(file.name)) {
         const pkg=await openPackage(new Uint8Array(await file.arrayBuffer()))
-        setPreview({doc:pkg.doc,title:pkg.manifest.title,warnings:pkg.manifest.warnings,pkg})
+        setPreview({doc:pkg.doc,title:pkg.manifest.title,warnings:pkg.manifest.warnings,pkg,scope})
       } else {
         if(!/\.(?:md|markdown|txt)$/i.test(file.name)) throw Error('请选择 Markdown 文件或本应用导出的图文 ZIP。')
         if(file.size>8*1024*1024) throw Error('Markdown 超过 8 MiB。')
@@ -137,14 +131,12 @@ export default function Exchange({saved=false,pages=[],doc,title,pageId,onImport
     })
   }
   function confirm(p:Preview) {
+    if (!onImport) return
     void run('正在导入新文档',async()=>{
-      const content=p.pkg ? await importPackage(p.pkg,async file=>{
-        const form=new FormData()
-        form.append('file',file)
-        const result=await api<{id:string}>('assets','POST',form)
-        return result.id
-      },location.origin) : p.doc
-      await onImport(content,p.title.trim() || '导入文档')
+      if(p.pkg && (!scope || p.scope?.userId!==scope.userId || p.scope.instanceId!==scope.instanceId))
+        throw Error('无法确认原账号和站点，请联网刷新后重新选择图文包。')
+      const {doc,zipKey}=p.pkg ? await preparePackage(p.pkg,scope,location.origin) : {doc:p.doc,zipKey:undefined}
+      await onImport(doc,p.title.trim() || '导入文档',zipKey)
       setPreview(undefined)
       setNotice('已创建导入文档。')
     })
@@ -152,7 +144,7 @@ export default function Exchange({saved=false,pages=[],doc,title,pageId,onImport
   return <section className="exchange" aria-label="导入与导出">
     {doc && <div className="exchange-section">
       <h3>导出文档</h3>
-      <p>Markdown 保留常用排版。图文包含原始正文、附件和离线阅读页，可再次导入。</p>
+      <p>Markdown 保留常用排版和顶层块定位。图文 ZIP 还保留嵌套段落定位、原始正文和附件，支持离线阅读和重新导入。</p>
       <div className="exchange-actions">
         <button type="button" disabled={!!busy || !doc} onClick={md}>下载 Markdown</button>
         <button type="button" disabled={!!busy || !doc} onClick={zip}>下载图文 ZIP</button>
@@ -179,7 +171,7 @@ export default function Exchange({saved=false,pages=[],doc,title,pageId,onImport
         <button disabled={!!busy} onClick={exportTree}>下载资料包 ZIP（{tree.filter(item=>!item.depth || selected.has(item.id)).length} 页）</button>
       </details>}
     </div>}
-    <div className="exchange-section">
+    {onImport && <div className="exchange-section">
       <h3>导入为新文档</h3>
       <p>选择 UTF-8 Markdown 或本应用导出的图文 ZIP。普通 Markdown 会分配新块 ID。</p>
       <input ref={picker} type="file" accept=".md,.markdown,.txt,.zip" hidden aria-label="选择导入文件" onChange={e=>{
@@ -188,10 +180,11 @@ export default function Exchange({saved=false,pages=[],doc,title,pageId,onImport
         if(f) choose(f)
       }}/>
       <button type="button" disabled={!!busy} onClick={()=>picker.current?.click()}>选择文件…</button>
-    </div>
-    {preview && <div className="exchange-preview">
+    </div>}
+    {onImport && preview && <div className="exchange-preview">
       <label>新文档标题<input maxLength={200} value={preview.title} onChange={e=>setPreview({...preview,title:e.target.value})}/></label>
       <p>{preview.doc.content?.length || 0} 个顶层块 · {preview.pkg?.manifest.assets.length || 0} 个包内附件</p>
+      {!!preview.pkg?.manifest.assets.length && <p>上传中断后，可在本机重新选择同一图文包。已上传的附件经核验后会继续使用。</p>}
       <blockquote>{(preview.doc.content || []).slice(0,4).map(textOf).join(' ').slice(0,180) || '（无文本预览）'}</blockquote>
       {!!preview.warnings.length && <ul>{preview.warnings.map((w,i)=><li key={i}>{w}</li>)}</ul>}
       <div className="exchange-actions"><button className="ws-primary" type="button" disabled={!!busy || !preview.title.trim()} onClick={()=>confirm(preview)}>确认导入</button><button type="button" disabled={!!busy} onClick={()=>setPreview(undefined)}>取消</button></div>

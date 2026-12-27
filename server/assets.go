@@ -28,11 +28,19 @@ func syncDir(dir string) error {
 }
 
 func (a *App) registerAssets(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/assets", a.handle(a.uploadAsset))
-	mux.HandleFunc("GET /api/assets/images", a.handle(a.recentImages))
-	mux.HandleFunc("GET /api/assets/{id}", a.handle(a.getAsset))
-	mux.HandleFunc("GET /api/assets/{id}/text", a.handle(a.imageText))
-	mux.HandleFunc("PUT /api/assets/{id}/text", a.handle(a.imageText))
+	scoped := func(fn handler) http.HandlerFunc {
+		return a.handle(func(w http.ResponseWriter, r *http.Request) error {
+			if err := checkWorkspace(r, a.db); err != nil {
+				return err
+			}
+			return fn(w, r)
+		})
+	}
+	mux.HandleFunc("POST /api/assets", scoped(a.uploadAsset))
+	mux.HandleFunc("GET /api/assets/images", scoped(a.recentImages))
+	mux.HandleFunc("GET /api/assets/{id}", scoped(a.getAsset))
+	mux.HandleFunc("GET /api/assets/{id}/text", scoped(a.imageText))
+	mux.HandleFunc("PUT /api/assets/{id}/text", scoped(a.imageText))
 }
 
 var assetType = regexp.MustCompile(`^[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+$`)
@@ -112,16 +120,29 @@ func (a *App) getAsset(w http.ResponseWriter, r *http.Request) error {
 	return a.serveAsset(w, r, row)
 }
 
+type assetFile struct {
+	name, kind, sha string
+	size            int64
+}
+
+func (f *assetFile) scan(row pgx.Row) error {
+	return row.Scan(&f.name, &f.kind, &f.sha, &f.size)
+}
+
 func (a *App) serveAsset(w http.ResponseWriter, r *http.Request, row pgx.Row) error {
-	var name, kind, sha string
-	var size int64
-	err := row.Scan(&name, &kind, &sha, &size)
+	var file assetFile
+	err := file.scan(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fail(404, "附件不存在")
 	}
 	if err != nil {
 		return err
 	}
+	return a.streamAsset(w, r, file)
+}
+
+func (a *App) streamAsset(w http.ResponseWriter, r *http.Request, file assetFile) error {
+	name, kind, sha, size := file.name, file.kind, file.sha, file.size
 	f, err := os.Open(assetPath(a.assetDir, sha))
 	if err != nil {
 		return err
@@ -157,7 +178,7 @@ func (a *App) serveAsset(w http.ResponseWriter, r *http.Request, row pgx.Row) er
 }
 
 func (a *App) recentImages(w http.ResponseWriter, r *http.Request) error {
-	rows, err := a.db.Query(r.Context(), `SELECT id,name FROM assets
+	rows, err := a.db.Query(r.Context(), `SELECT id,name,mime FROM assets
 		WHERE owner_id=$1 AND mime IN ('image/png','image/jpeg','image/gif','image/webp','image/avif')
 		ORDER BY used_at DESC NULLS LAST,id LIMIT 36`, ownerID(r))
 	if err != nil {
@@ -166,11 +187,11 @@ func (a *App) recentImages(w http.ResponseWriter, r *http.Request) error {
 	defer rows.Close()
 	result := []M{}
 	for rows.Next() {
-		var id, name string
-		if err = rows.Scan(&id, &name); err != nil {
+		var id, name, mimeType string
+		if err = rows.Scan(&id, &name, &mimeType); err != nil {
 			return err
 		}
-		result = append(result, M{"id": id, "name": name})
+		result = append(result, M{"id": id, "name": name, "mime": mimeType})
 	}
 	if err = rows.Err(); err != nil {
 		return err

@@ -115,8 +115,10 @@ func searchQuery(term string, scoped, dated bool, kind string) (string, string) 
         FROM visible p WHERE ` + predicate("p.title")
 	if kind != "titles" {
 		blockFilter := ""
-		if kind == "blocks" {
+		if kind == "blocks" || kind == "body" {
 			hits += " AND false"
+		}
+		if kind == "blocks" {
 			blockFilter = " AND b.type IN ('paragraph','heading','codeBlock')"
 		}
 
@@ -144,7 +146,7 @@ func searchQuery(term string, scoped, dated bool, kind string) (string, string) 
 		rest := `SELECT p.id,b.id AS block_id,p.title,b.body,1 AS priority,b.ordinal,p.updated_at
         FROM blocks b JOIN visible p ON b.page_id=p.id
         WHERE ` + predicate("b.body") + blockFilter
-		if kind == "" {
+		if kind == "" || kind == "body" {
 			rest += `
         UNION ALL
         SELECT p.id,b.id,p.title,a.ocr_text,2,b.ordinal,p.updated_at
@@ -176,9 +178,29 @@ func searchQuery(term string, scoped, dated bool, kind string) (string, string) 
 func (a *App) searchPages(w http.ResponseWriter, r *http.Request) error {
 	params := r.URL.Query()
 	q := strings.TrimSpace(params.Get("q"))
-	scoped := params.Has("root")
-	if scoped && !validUUID(params.Get("root")) {
+	// Accept either client's parameter names. A conflicting pair must
+	// never silently widen the requested search.
+	root := params.Get("root")
+	if params.Has("rootId") {
+		if params.Has("root") && !strings.EqualFold(root, params.Get("rootId")) {
+			return fail(400, "搜索起始页不一致")
+		}
+		root = params.Get("rootId")
+	}
+	scoped := params.Has("root") || params.Has("rootId")
+	if scoped && !validUUID(root) {
 		return fail(400, "无效的搜索起始页")
+	}
+	kind := params.Get("kind")
+	if params.Has("scope") {
+		mapped, ok := map[string]string{"all": "", "title": "titles", "body": "body"}[params.Get("scope")]
+		if !ok || params.Has("kind") && kind != mapped {
+			return fail(400, "无效的搜索范围")
+		}
+		kind = mapped
+	}
+	if kind != "" && kind != "blocks" && kind != "titles" && kind != "body" {
+		return fail(400, "无效的搜索类型")
 	}
 	dated := params.Has("from") || params.Has("until")
 	if q == "" && !dated {
@@ -186,10 +208,6 @@ func (a *App) searchPages(w http.ResponseWriter, r *http.Request) error {
 	}
 	if utf8.RuneCountInString(q) > 500 || strings.ContainsRune(q, 0) {
 		return fail(400, "搜索词无效或过长")
-	}
-	kind := params.Get("kind")
-	if kind != "" && kind != "blocks" && kind != "titles" {
-		return fail(400, "无效的搜索类型")
 	}
 	if q == "" {
 		kind = "titles"
@@ -206,7 +224,7 @@ func (a *App) searchPages(w http.ResponseWriter, r *http.Request) error {
 	}
 	args := []any{ownerID(r), pattern, q}
 	if scoped {
-		args = append(args, params.Get("root"))
+		args = append(args, root)
 	}
 	if dated {
 		// The browser resolves local midnights (including daylight-saving

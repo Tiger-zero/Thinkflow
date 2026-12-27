@@ -2,6 +2,8 @@ const lines: Record<string, string> = {
   plus: 'M12 5v14M5 12h14', chevron: 'm8 10 4 4 4-4', right: 'm9 6 6 6-6 6',
   undo: 'm9 6-5 5 5 5M5 11h8a6 6 0 0 1 6 6', redo: 'm15 6 5 5-5 5m4-5h-8a6 6 0 0 0-6 6',
   bold: 'M7 4h6a4 4 0 0 1 0 8H7Zm0 8h7a4 4 0 0 1 0 8H7Z', italic: 'M11 4h8M5 20h8M15 4 9 20',
+  underline: 'M6 4v7a6 6 0 0 0 12 0V4M4 21h16',
+  strike: 'M17 6c-1-3-10-3-10 1 0 2 2 3 5 4m3 2c6 3 0 10-8 5M3 12h18',
   link: 'm10 14 4-4m-6 4-1 1a3 3 0 0 1-4-4l4-4a3 3 0 0 1 4 0m2 10a3 3 0 0 0 4 0l4-4a3 3 0 0 0-4-4l-1 1',
   list: 'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
   ordered: 'M10 6h11M10 12h11M10 18h11M3 5l2-1v5m-1 0h2M3 15a1.6 1.6 0 0 1 3 1l-3 3h3.5',

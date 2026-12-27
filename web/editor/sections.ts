@@ -5,6 +5,7 @@ import { Plugin, PluginKey, TextSelection, type Transaction } from '@tiptap/pm/s
 import { ReplaceStep } from '@tiptap/pm/transform'
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
 import { uuid } from '../uuid.js'
+import { remapCopiedHref, type LinkSource } from '../links.ts'
 import { isRemotePlainParagraph } from './remoteParagraph.js'
 
 export interface Chapter {
@@ -75,11 +76,18 @@ export function headingAtLine(headings: readonly HTMLElement[], line: number) {
   return headings[Math.max(0, lo - 1)]
 }
 
+// Search and reference paths use lowercase UUIDs. Historical documents can
+// retain their original casing in both snapshots and the live editor.
+function matchesBlockId(value: unknown, id: string) {
+  return value === id || typeof value === 'string' && value.toLowerCase() === id
+}
+
 export function blockOffset(doc: DocNode, id: string): number | null {
+  const key = id.toLowerCase()
   let found: number | null = null
   doc.descendants((node, pos) => {
     if (found !== null) return false
-    if (node.attrs.id === id) { found = pos; return false }
+    if (matchesBlockId(node.attrs.id,key)) { found = pos; return false }
     return true
   })
   return found
@@ -203,10 +211,10 @@ export function uploadPositions() {
 }
 
 // Used for duplicating a block, including links between nodes in the copy.
-export function duplicateFragment(fragment: Fragment) {
+export function duplicateFragment(fragment: Fragment, source: LinkSource = {}) {
   const ids = new Map<string, string>()
   fragment.descendants(node => {
-    if (node.attrs.id) ids.set(node.attrs.id, uuid())
+    if (node.attrs.id) ids.set(node.attrs.id.toLowerCase(), uuid())
   })
   function copy(content: Fragment): Fragment {
     const nodes: DocNode[] = []
@@ -214,13 +222,11 @@ export function duplicateFragment(fragment: Fragment) {
       const marks = node.marks.map(mark => {
         if (mark.type.name !== 'link') return mark
         const href = String(mark.attrs.href || '')
-        const hash = href.lastIndexOf('#b-')
-        if (hash < 0) return mark
-        const id = ids.get(href.slice(hash + 3))
-        return id ? mark.type.create({ ...mark.attrs, href: '#b-' + id }) : mark
+        const mapped = remapCopiedHref(href, ids, source)
+        return mapped === href ? mark : mark.type.create({ ...mark.attrs, href: mapped })
       })
       nodes.push(node.isText ? node.mark(marks) : node.type.create(
-        node.attrs.id ? { ...node.attrs, id: ids.get(node.attrs.id) } : node.attrs,
+        node.attrs.id ? { ...node.attrs, id: ids.get(node.attrs.id.toLowerCase()) } : node.attrs,
         copy(node.content), marks,
       ))
     })

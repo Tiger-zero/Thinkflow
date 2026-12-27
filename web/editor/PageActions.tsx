@@ -2,13 +2,13 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Editor } from '@tiptap/react'
 import type { Node } from '@tiptap/pm/model'
 import { TextSelection } from '@tiptap/pm/state'
-import { uuid, type Doc, type Page } from '../data'
+import { uuid, type Snapshot, type Page } from '../data'
 import Dialog from '../Dialog'
 import { canDismissTemplate, type TemplateAttempt, type TemplateSelection } from '../templateRequest'
-import { TemplatePicker, templateDoc } from '../Templates'
+import { TemplatePicker } from '../Templates'
 import { commitBlock } from './blockActions'
 
-export type CreateChild = (child: TemplateSelection | { title: string; doc?: Doc; key: string }) => Promise<string>
+export type CreateChild = (child: TemplateSelection) => Promise<string>
 export type PageAction = {doc: Node, from:number, to:number} & (
   {kind:'reference', query:string} | {kind:'child', afterBlock?:boolean}
 )
@@ -39,7 +39,7 @@ export function PageActions({editor, request, pages, parent, create, close, plac
   const [active,setActive]=useState(0)
   const [saving,setSaving]=useState(false)
   const [error,setError]=useState('')
-  const last=useRef<{signature:string,key:string,doc?:Doc} | undefined>(undefined)
+  const sourceRef = useRef<Snapshot | undefined>(undefined)
   const [attempt, setAttempt] = useState<TemplateAttempt>()
   const submitting=useRef(false)
   // Switching collaboration modes replaces the editor, including this dialog.
@@ -118,22 +118,14 @@ export function PageActions({editor, request, pages, parent, create, close, plac
     setSaving(true)
     setError('')
     try {
-      if (attempt || form.get('template') === 'page') {
-        const id = await create({ title, form, attempt, remember: next => {
-          if (!mounted.current && !next.createdId) throw new Error('父页已更换，未发出创建请求。')
-          pending.current = next
-          setAttempt(next)
-        } })
-        if (!mounted.current) return
-        pending.current = undefined
-        insert(id, title)
-        return
-      }
-      const signature=JSON.stringify([title,form.get('template')])
-      if (last.current?.signature!==signature)
-        last.current={signature,key:uuid(),doc:templateDoc(form)}
-      const id=await create({title,doc:last.current.doc,key:last.current.key})
-      insert(id,title)
+      const id = await create({ title, form, attempt, preview: sourceRef.current, remember: next => {
+        if (!mounted.current && next && !next.createdId) throw new Error('父页已更换，未发出创建请求。')
+        pending.current = next
+        setAttempt(next)
+      } })
+      if (!mounted.current) return
+      pending.current = undefined
+      insert(id, title)
     } catch (e) {
       setError(e instanceof Error ? e.message : '暂时无法创建子页，请重试。')
     } finally {
@@ -156,7 +148,7 @@ export function PageActions({editor, request, pages, parent, create, close, plac
       {existing.map(p=><button key={p.id} type="button" disabled={locked} onClick={()=>insert(p.id,p.title)}>
         使用已有同名子页「{p.title}」
       </button>)}
-      <TemplatePicker disabled={locked} pages={available} ancestors={p=>ancestors(p,pages)}/>
+      <TemplatePicker sourceRef={sourceRef} disabled={locked} pages={available} ancestors={p=>ancestors(p,pages)}/>
       <p className="ws-template-note">{create ? '创建后继续编辑当前页面。撤销链接不会删除子页。' : '当前为只读模式，恢复编辑后可继续创建。'}</p>
       {error && <p role="alert">{error}</p>}
       <footer>

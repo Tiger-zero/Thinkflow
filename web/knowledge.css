@@ -40,6 +40,7 @@
 .ws-backlinks :is(strong,span) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 .ws-backlinks > div strong { font-weight: 500; color: var(--ws-active) }
 .ws-backlinks p { margin: 6px 0; color: var(--ws-muted) }
+.ws-dialog .ws-backlinks { margin-top: 0; padding-top: 0; border: none }
 
 .ws-reference {
   width: clamp(280px, 32vw, 520px);
@@ -79,6 +80,7 @@ dialog.ws-reference::backdrop { background: var(--ws-overlay) }
 }
 
 .ws-dialog .ws-results { grid-template-columns: minmax(0,1fr) auto }
+.ws-dialog .ws-pick-result { grid-template-columns: minmax(0,1fr) }
 .ws-dialog .ws-results .ws-hit-side {
   align-self: center;
   display: block;

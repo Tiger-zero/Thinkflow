@@ -33,9 +33,11 @@ type actorKey struct{}
 type account struct {
 	ID       string `json:"id"`
 	Username string `json:"username"`
+	Reader   bool   `json:"reader,omitempty"`
 }
 
-func ownerID(r *http.Request) string { return r.Context().Value(actorKey{}).(account).ID }
+func actor(r *http.Request) account  { return r.Context().Value(actorKey{}).(account) }
+func ownerID(r *http.Request) string { return actor(r).ID }
 
 type credentials struct{ Username, Password, Token string }
 type window struct {
@@ -113,7 +115,10 @@ func (a *App) registerAuth(mux *http.ServeMux) {
 		return respond(w, 201, M{"username": c.Username})
 	}))
 	mux.HandleFunc("POST /api/login", public(a.login))
-	mux.HandleFunc("GET /api/me", a.handle(func(w http.ResponseWriter, r *http.Request) error {
+	mux.HandleFunc("GET /api/me", a.signedIn(func(w http.ResponseWriter, r *http.Request) error {
+		if actor(r).Reader {
+			return respond(w, 200, actor(r))
+		}
 		var instance string
 		if err := a.db.QueryRow(r.Context(), "SELECT "+instanceField).Scan(&instance); err != nil {
 			return err
@@ -126,9 +131,9 @@ func (a *App) registerAuth(mux *http.ServeMux) {
 			account
 			InstanceID   string          `json:"instanceId"`
 			Capabilities map[string]bool `json:"capabilities,omitempty"`
-		}{r.Context().Value(actorKey{}).(account), instance, capabilities})
+		}{actor(r), instance, capabilities})
 	}))
-	mux.HandleFunc("POST /api/logout", a.handle(func(w http.ResponseWriter, r *http.Request) error {
+	mux.HandleFunc("POST /api/logout", a.signedIn(func(w http.ResponseWriter, r *http.Request) error {
 		cookie, _ := r.Cookie(sessionName)
 		err := a.write(r.Context(), func(tx pgx.Tx) error {
 			_, err := tx.Exec(r.Context(), "DELETE FROM auth_sessions WHERE token_hash=$1", sessionDigest(cookie.Value))
@@ -185,14 +190,13 @@ func (a *App) createAdmin(ctx context.Context, c credentials, cli bool) error {
 		if !cli && subtle.ConstantTimeCompare(got[:], hash) != 1 {
 			return fail(403, "初始化码无效，请核对当前初始化码")
 		}
-		if c.Username == "" || utf8.RuneCountInString(c.Username) > 100 || strings.TrimSpace(c.Username) != c.Username || strings.IndexFunc(c.Username, unicode.IsControl) != -1 {
-			return fail(400, "用户名须为 1–100 个字符，首尾不能有空格")
+		if err := checkUsername(c.Username); err != nil {
+			return err
 		}
-		if n := utf8.RuneCountInString(c.Password); n < 12 || n > 1024 {
-			return fail(400, "密码长度须为 12–1024 个字符")
+		encoded, err := a.encodePassword(ctx, c.Password)
+		if err != nil {
+			return err
 		}
-		salt := randomBytes(16)
-		encoded := passwordPrefix + base64.RawStdEncoding.EncodeToString(salt) + "$" + base64.RawStdEncoding.EncodeToString(passwordKey(c.Password, salt))
 		if _, err = tx.Exec(ctx, "INSERT INTO users(username,password_hash) VALUES($1,$2)", c.Username, encoded); err != nil {
 			return err
 		}
@@ -200,6 +204,38 @@ func (a *App) createAdmin(ctx context.Context, c credentials, cli bool) error {
 		return err
 	})
 }
+
+func checkUsername(name string) error {
+	if name == "" || utf8.RuneCountInString(name) > 100 || strings.TrimSpace(name) != name || strings.IndexFunc(name, unicode.IsControl) != -1 {
+		return fail(400, "用户名须为 1–100 个字符，首尾不能有空格")
+	}
+	return nil
+}
+
+// Bound the combined RAM used by login and account creation on small hosts.
+func (a *App) passwordWork(ctx context.Context, work func()) error {
+	select {
+	case a.passwords <- struct{}{}:
+		defer func() { <-a.passwords }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	work()
+	return nil
+}
+
+func (a *App) encodePassword(ctx context.Context, password string) (string, error) {
+	if n := utf8.RuneCountInString(password); n < 12 || n > 1024 {
+		return "", fail(400, "密码长度须为 12–1024 个字符")
+	}
+	var encoded string
+	err := a.passwordWork(ctx, func() {
+		salt := randomBytes(16)
+		encoded = passwordPrefix + base64.RawStdEncoding.EncodeToString(salt) + "$" + base64.RawStdEncoding.EncodeToString(passwordKey(password, salt))
+	})
+	return encoded, err
+}
+
 func passwordKey(s string, salt []byte) []byte {
 	return argon2.IDKey([]byte(s), salt, 3, 64*1024, 1, 32)
 }
@@ -236,23 +272,29 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	var user account
 	var hash string
-	err := a.db.QueryRow(ctx, "SELECT id,username,password_hash FROM users WHERE username=$1", c.Username).Scan(&user.ID, &user.Username, &hash)
+	err := a.db.QueryRow(ctx, "SELECT id,username,is_reader,password_hash FROM users WHERE username=$1", c.Username).Scan(&user.ID, &user.Username, &user.Reader, &hash)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	// Bound the total RAM spent on simultaneous Argon2 computations on small hosts.
-	select {
-	case a.passwords <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+	var matches bool
+	if err := a.passwordWork(ctx, func() { matches = matchPassword(hash, c.Password) }); err != nil {
+		return err
 	}
-	matches := matchPassword(hash, c.Password)
-	<-a.passwords
+	const denied = "账号或密码错误，或分享已失效"
 	if !matches {
-		return fail(401, "账号或密码错误")
+		return fail(401, denied)
 	}
 	token := hex.EncodeToString(randomBytes(32))
 	err = a.write(ctx, func(tx pgx.Tx) error {
+		if user.Reader {
+			allowed, err := hasReaderAccess(ctx, tx, user.ID)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				return fail(401, denied)
+			}
+		}
 		if _, err := tx.Exec(ctx, "DELETE FROM auth_sessions WHERE expires_at<=now()"); err != nil {
 			return err
 		}
@@ -271,8 +313,8 @@ func (a *App) authenticate(r *http.Request) (account, error) {
 	if err != nil || len(cookie.Value) != 64 {
 		return u, fail(401, "请登录工作区")
 	}
-	err = a.db.QueryRow(r.Context(), `SELECT u.id,u.username FROM auth_sessions s JOIN users u ON s.user_id=u.id
- WHERE s.token_hash=$1 AND s.expires_at>now()`, sessionDigest(cookie.Value)).Scan(&u.ID, &u.Username)
+	err = a.db.QueryRow(r.Context(), `SELECT u.id,u.username,u.is_reader FROM auth_sessions s JOIN users u ON s.user_id=u.id
+ WHERE s.token_hash=$1 AND s.expires_at>now()`, sessionDigest(cookie.Value)).Scan(&u.ID, &u.Username, &u.Reader)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return u, fail(401, "请登录工作区")
 	}

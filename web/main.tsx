@@ -36,7 +36,10 @@ function prepareOffline() {
   check()
 }
 
+const Reader = feature('只读分享', () => import('./sharing/Reader'))
+const shareId = /^\/s\/([a-f0-9-]{36})\/?$/i.exec(location.pathname)?.[1]
 const SharedPage = feature('分享页面', () => import('./SharedPage'))
 const root = createRoot(document.getElementById('root')!)
 if (location.pathname === '/share') root.render(<SharedPage/>)
+else if (shareId) root.render(<Reader id={shareId} />)
 else root.render(<App prepareOffline={prepareOffline} />)

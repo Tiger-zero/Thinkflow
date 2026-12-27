@@ -1,13 +1,13 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { api, type Page } from './data'
-import { allowedPages, onDenied } from './pageCache'
-import { offlineHits, searchDelay, titleHit, type Hit } from './searchResults'
+import type { Page } from './data'
+import { useWorkspaceSearch } from './useWorkspaceSearch'
+import { pagePath } from './links'
+import { titleHit, type Hit, type SearchKind } from './searchResults'
 export { plain } from './searchResults'
 import { Icon } from './icons'
 import { highlight } from './Sidebar'
 import { reviewPool, searchRange, subtree } from './knowledge'
 
-type Response = { query: string; filter: string; root?: string; hits: Hit[]; offline?: boolean; partial?: boolean; error?: string }
 type Props = {
   initialQuery: string
   currentId?: string
@@ -15,8 +15,10 @@ type Props = {
   pages: Page[]
   ancestors: (page: Page) => Page[]
   recent: string[]
-  onOpen: (id: string, block?: string) => void
-  onReference: (id: string, block?: string) => void
+}
+type Open = (id: string, block?: string) => void
+type Actions = {onOpen:Open, onReference:Open, onPick?:never} | {
+  onPick:(hit:Hit)=>void, onOpen?:never, onReference?:never
 }
 
 export function selectedText() {
@@ -28,25 +30,7 @@ export function selectedText() {
   return Array.from(selection.toString().trim().replace(/[\r\n]+/g, ' ')).slice(0, 500).join('')
 }
 
-async function searchWorkspace(
-  userId: string, pages: Page[], query: string, filter: string, root: string | undefined,
-  signal: AbortSignal, progress: (result: Response) => void,
-): Promise<Response> {
-  try {
-    const scope = root ? '&root=' + encodeURIComponent(root) : ''
-    const hits = await api<Hit[]>('search?q=' + encodeURIComponent(query) + scope + filter, 'GET', undefined, signal)
-    return { query, filter, root, hits }
-  } catch (e) {
-    if (signal.aborted || !(e instanceof TypeError)) throw e
-    if (filter) throw new Error('离线副本缺少完整时间记录，联网后可按日期筛选。')
-  }
-  const byId = new Map(pages.map(page => [page.id, page]))
-  const hits = await offlineHits(allowedPages(userId, byId, signal), byId, query, signal,
-    hits => progress({ query, filter, root, hits, offline: true, partial: true }))
-  return { query, filter, root, hits, offline: true }
-}
-
-function Review({pages,currentId,ancestors,recent,onOpen}:Pick<Props,'pages'|'currentId'|'ancestors'|'recent'|'onOpen'>) {
+function Review({pages,currentId,ancestors,recent,onOpen}:Omit<Props,'initialQuery'|'userId'> & {onOpen:Open}) {
   const [topic, setTopic] = useState('')
   const folders = useMemo(() => {
     const parents = new Set(pages.map(p => p.parentId))
@@ -66,19 +50,19 @@ function Review({pages,currentId,ancestors,recent,onOpen}:Pick<Props,'pages'|'cu
   </div>
 }
 
-export default function Search({ initialQuery, currentId, userId, pages: allPages, recent, onOpen, onReference, ancestors }: Props) {
+export default function Search({ initialQuery, currentId, userId, pages: allPages, recent, onOpen, onReference, ancestors, onPick }: Props & Actions) {
   const [text, setText] = useState(initialQuery)
-  const [titlesOnly, setTitlesOnly] = useState(false)
+  const [kind, setKind] = useState<SearchKind>('')
+  const titlesOnly = kind === 'titles'
   const [scoped, setScoped] = useState(false)
   const [created, setCreated] = useState(false)
   const [period, setPeriod] = useState('')
   const [start, setStart] = useState('')
   const [end, setEnd] = useState('')
   const range = searchRange(period, start, end)
-  const filter = range ? range + (created ? '&dateField=created' : '') + (titlesOnly ? '&kind=titles' : '') : ''
+  const dates = range ? range + (created ? '&dateField=created' : '') : ''
   const root = scoped ? currentId : undefined
   const pages = useMemo(() => root ? subtree(allPages, root) : allPages, [root, allPages])
-  const [response, setResponse] = useState<Response>()
   const [active, setActive] = useState(0)
   const [waiting, setWaiting] = useState(false)
   const input = useRef<HTMLInputElement>(null)
@@ -86,7 +70,7 @@ export default function Search({ initialQuery, currentId, userId, pages: allPage
   const query = text.trim()
   const searching = !!query || !!period
   const fetchHits = range !== undefined && (!!range || !titlesOnly && !!query)
-  const result = fetchHits && response?.query === query && response.root === root && response.filter === filter ? response : undefined
+  const result = useWorkspaceSearch(fetchHits ? {userId,pages,query,kind,root,dates} : undefined)
   const hits = useMemo(() => {
     if (!searching) return recent.flatMap(id => {
       const page = pages.find(p => p.id === id)
@@ -124,38 +108,13 @@ export default function Search({ initialQuery, currentId, userId, pages: allPage
     const timer = setTimeout(() => setWaiting(true), 340)
     return () => clearTimeout(timer)
   }, [fetchHits, query, root, result])
-  useEffect(() => {
-    if (!fetchHits) return
-    const controller = new AbortController()
-    const { signal } = controller
-    const denied = new Set<string>()
-    const unsubscribe = onDenied(id => {
-      denied.add(id)
-      setResponse(prev => prev && {...prev, hits:prev.hits.filter(hit => hit.pageId !== id)})
-    })
-    const publish = (next: Response) => {
-      if (!signal.aborted) setResponse(denied.size ? {...next, hits:next.hits.filter(hit => !denied.has(hit.pageId))} : next)
-    }
-    const timer = setTimeout(async () => {
-      try {
-        publish(await searchWorkspace(userId, pages, query, filter, root, signal, publish))
-      } catch (e) {
-        publish({ query, root, filter, hits: [], error: e instanceof Error ? e.message : String(e) })
-      }
-    }, searchDelay(query))
-    return () => {
-      unsubscribe()
-      controller.abort()
-      clearTimeout(timer)
-    }
-  }, [fetchHits, query, root, filter, userId, pages])
   useLayoutEffect(() => {
     selected.current?.scrollIntoView({ block: 'nearest' })
   }, [active, hits[active]])
   function choose(hit: Hit, newTab = false) {
+    if (onPick) return onPick(hit)
     if (!newTab) return onOpen(hit.pageId, hit.blockId || undefined)
-    const anchor = hit.blockId ? '#b-' + encodeURIComponent(hit.blockId) : ''
-    window.open('/p/' + encodeURIComponent(hit.pageId) + anchor, '_blank', 'noopener,noreferrer')
+    window.open(pagePath(hit.pageId,hit.blockId), '_blank', 'noopener,noreferrer')
   }
   return <>
     <input
@@ -167,7 +126,6 @@ export default function Search({ initialQuery, currentId, userId, pages: allPage
       placeholder={titlesOnly ? '输入页面标题…' : '输入页名或正文片段…'}
       value={text}
       onChange={e => {
-        if (e.target.value.trim() !== query) setResponse(undefined)
         setText(e.target.value)
         setActive(0)
       }}
@@ -179,39 +137,37 @@ export default function Search({ initialQuery, currentId, userId, pages: allPage
           setActive(i => (i + step + hits.length) % hits.length)
         } else if (e.key === 'Enter' && hits[active]) {
           e.preventDefault()
-          if (e.altKey) onReference(hits[active].pageId,hits[active].blockId || undefined)
+          if (e.altKey && onReference) onReference(hits[active].pageId,hits[active].blockId || undefined)
           else choose(hits[active], e.ctrlKey || e.metaKey)
         }
       }}
     />
     <div className="ws-search-options">
-      <label>
-        <input type="checkbox" checked={titlesOnly} onChange={e => {
-          setTitlesOnly(e.target.checked)
+      {(['titles','body'] as const).map(value => <label key={value}>
+        <input type="checkbox" checked={kind === value} onChange={e => {
+          setKind(e.target.checked ? value : '')
           setActive(0)
-          setResponse(undefined)
           input.current?.focus()
         }} />
-        仅搜索标题
-      </label>
+        {value === 'titles' ? '仅搜索标题' : '仅搜索正文'}
+      </label>)}
       {currentId && <label>
         <input type="checkbox" checked={scoped} onChange={e => {
           setScoped(e.target.checked)
           setActive(0)
-          setResponse(undefined)
           input.current?.focus()
         }} />
         本页及子页
       </label>}
-      <span><kbd>↑</kbd> <kbd>↓</kbd> 选择　<kbd>Enter</kbd> 打开　<kbd>Alt + Enter</kbd> 右侧打开　<kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'} + 点击</kbd> 新标签页</span>
+      <span><kbd>↑</kbd> <kbd>↓</kbd> 选择　<kbd>Enter</kbd> {onPick ? '插入链接' : <>打开　<kbd>Alt + Enter</kbd> 右侧打开　<kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'} + 点击</kbd> 新标签页</>}</span>
     </div>
     <div className="ws-search-dates">
-      <select aria-label="筛选日期类型" value={created?'created':'updated'} onChange={e=>{setCreated(e.target.value==='created');setActive(0);setResponse(undefined)}}>
+      <select aria-label="筛选日期类型" value={created?'created':'updated'} onChange={e=>{setCreated(e.target.value==='created');setActive(0)}}>
         <option value="updated">更新时间</option>
         <option value="created">创建时间</option>
       </select>
       <label>范围
-        <select aria-label="最近更新" value={period} onChange={e => {setPeriod(e.target.value); setActive(0); setResponse(undefined)}}>
+        <select aria-label="最近更新" value={period} onChange={e => {setPeriod(e.target.value); setActive(0)}}>
           <option value="">不限时间</option>
           <option value="1">今天</option>
           <option value="7">最近 7 天</option>
@@ -220,24 +176,24 @@ export default function Search({ initialQuery, currentId, userId, pages: allPage
         </select>
       </label>
       {period === 'custom' && <>
-        <input type="date" aria-label="开始日期" value={start} onChange={e => {setStart(e.target.value); setActive(0); setResponse(undefined)}}/>
+        <input type="date" aria-label="开始日期" value={start} onChange={e => {setStart(e.target.value); setActive(0)}}/>
         至
-        <input type="date" aria-label="结束日期" value={end} onChange={e => {setEnd(e.target.value); setActive(0); setResponse(undefined)}}/>
+        <input type="date" aria-label="结束日期" value={end} onChange={e => {setEnd(e.target.value); setActive(0)}}/>
       </>}
     </div>
     {created && pages.some(p=>p.createdAt===null) && <p className="ws-search-caption">部分旧页创建时间未知，指定创建日期后将略过这些页面。</p>}
     {!searching && <>
-      <Review pages={pages} currentId={currentId} recent={recent} ancestors={ancestors} onOpen={onOpen}/>
+      {onOpen && <Review pages={pages} currentId={currentId} recent={recent} ancestors={ancestors} onOpen={onOpen}/>}
       <h3 className="ws-search-caption">最近访问</h3>
     </>}
     {searching && hits.length > 0 && <p role="status" className="ws-search-caption">{result?.offline && hits.length > 100 ? `第 ${first + 1}–${first + visible.length} 条，共` : '已显示'} {hits.length} 条结果</p>}
-    {result?.offline && <p className="ws-search-caption">离线搜索仅包含本机已访问的页面</p>}
+    {result?.offline && <p className="ws-search-caption">离线搜索仅包含本机已访问的页面，仅检索已缓存的同步副本。</p>}
     {range === undefined ? <p role="status" className="ws-search-caption">请选择完整日期，结束日不能早于开始日。</p> :
       result?.error ? <p role="alert" className="ws-notice">{result.error}</p> :
       result?.partial ? <p role="status" className="ws-search-caption">正在搜索…</p> :
       fetchHits && !result ? waiting && <p role="status" className="ws-search-empty">正在搜索…</p> :
       !hits.length && <p role="status" className="ws-search-empty">{searching ? '未找到相关页面' : '暂无最近访问的页面'}</p>}
-    <div id="ws-search-results" className="ws-results" role="listbox" aria-busy={fetchHits && (!result || !!result.partial)} aria-label={searching ? '搜索结果' : '最近访问'}>
+    <div id="ws-search-results" className={onPick ? "ws-results ws-pick-result" : "ws-results"} role="listbox" aria-busy={fetchHits && (!result || !!result.partial)} aria-label={searching ? '搜索结果' : '最近访问'}>
       {visible.map((hit, offset) => {
         const index = first + offset
         return <Fragment key={index}>
@@ -255,8 +211,8 @@ export default function Search({ initialQuery, currentId, userId, pages: allPage
             {paths.get(hit.pageId) && <span className="ws-hit-path" title={paths.get(hit.pageId)}><bdi>{paths.get(hit.pageId)}</bdi></span>}
             {hit.text !== hit.title && <span>{highlight(hit.text, query)}</span>}
           </button>
-          <button type="button" className="ws-hit-side" title="在右侧打开 · Alt + Enter" tabIndex={index===active ? 0 : -1}
-            onClick={() => onReference(hit.pageId,hit.blockId || undefined)}>在右侧打开</button>
+          {onReference && <button type="button" className="ws-hit-side" title="在右侧打开 · Alt + Enter" tabIndex={index===active ? 0 : -1}
+            onClick={() => onReference(hit.pageId,hit.blockId || undefined)}>在右侧打开</button>}
         </Fragment>
       })}
     </div>

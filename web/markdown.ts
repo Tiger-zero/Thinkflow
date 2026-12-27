@@ -5,21 +5,15 @@ import { toMarkdown } from 'mdast-util-to-markdown'
 import { uuid } from './uuid.js'
 import { noteMarker } from './editor/footnotes'
 import { validHref } from './editor/schema'
+import { isId, localAssetId, remapCopiedHref } from './links'
+import type { DocNode } from './model'
+import type { Doc } from './data'
 
-export type DocNode = {
-  type: string
-  text?: string
-  attrs?: Record<string, any>
-  marks?: { type: string, attrs?: Record<string, any> }[]
-  content?: DocNode[]
-}
+export type { DocNode } from './model'
 type Md = { type: string, children?: Md[], [key: string]: any }
-const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
-export const isId = (v: unknown): v is string => typeof v === 'string' && uuidPattern.test(v)
-const localAsset = /^\/api\/assets\/([a-f\d-]+)$/i
 export function assetId(node: DocNode) {
-  const id = node.attrs?.assetId || localAsset.exec(node.attrs?.src || '')?.[1]
-  return isId(id) ? id : null
+  const id = node.attrs?.assetId || localAssetId(node.attrs?.src || '')
+  return isId(id) ? id.toLowerCase() : null
 }
 export function safeLink(value: unknown): string | null {
   if (typeof value !== 'string' || /[\x00-\x20\\]/.test(value) || !validHref(value)) return null
@@ -106,12 +100,12 @@ export function readMarkdown(input: string) {
         let inlines: DocNode[] = []
         for (const child of c) {
           const v = reference(child)
-          const id = localAsset.exec(v.url || '')?.[1]
-          if (v.type === 'image' && isId(id)) {
+          const id = localAssetId(v.url || '')
+          if (v.type === 'image' && id) {
             if (inlines.length) result.push(paragraph(inlines))
             inlines = []
             result.push(block('image', [], {assetId:id,src:v.url,alt:v.alt || '',title:v.title || null}))
-          } else if (v.type === 'link' && c.length === 1 && isId(id)) {
+          } else if (v.type === 'link' && c.length === 1 && id) {
             result.push(block('attachment', [], {assetId:id, name:inline(v).map(textOf).join('') || '附件'}))
           } else inlines.push(...inline(v))
         }
@@ -171,12 +165,26 @@ export function readMarkdown(input: string) {
   }
   const content: DocNode[] = []
   const anchors = new Map<string,string>()
+  const duplicates = new Set<string>()
   let previousAnchor: string | undefined
+  function append(nodes: DocNode[]) {
+    if (previousAnchor && nodes[0]?.attrs?.id) {
+      if (anchors.has(previousAnchor)) {
+        anchors.delete(previousAnchor)
+        duplicates.add(previousAnchor)
+        warnings.add('文中有重复的块锚点，无法确定目标，已保留原链接。')
+      } else if (!duplicates.has(previousAnchor)) anchors.set(previousAnchor, nodes[0].attrs.id)
+    }
+    previousAnchor = undefined
+    content.push(...nodes)
+  }
   for (const item of ast.children || []) {
     const rawHtml = item.type === 'html' ? item.value :
       item.type === 'paragraph' && item.children?.every(v=>v.type === 'html') ? item.children.map(v=>v.value).join('') : ''
     const match = /^<a id="b-([a-f\d-]+)"><\/a>$/i.exec(rawHtml.trim())
     if (match && isId(match[1])) {
+      // Markdown omits empty paragraphs, leaving consecutive or trailing anchors.
+      if (previousAnchor) append([paragraph()])
       previousAnchor = match[1].toLowerCase()
       continue
     }
@@ -184,11 +192,9 @@ export function readMarkdown(input: string) {
     // character reference also decodes to the text "[toc]" but stays literal.
     const token = item.type === 'paragraph' && item.children?.length === 1 ? item.children[0] : null
     const toc = token?.type === 'text' && /^\[toc\]$/i.test(source.slice(token.position.start.offset, token.position.end.offset))
-    const nodes = toc ? [block('tableOfContents', [])] : blocks(item)
-    if (previousAnchor && nodes[0]?.attrs?.id) anchors.set(previousAnchor,nodes[0].attrs.id)
-    previousAnchor = undefined
-    content.push(...nodes)
+    append(toc ? [block('tableOfContents', [])] : blocks(item))
   }
+  if (previousAnchor) append([paragraph()])
   for (const id of noteIds.values()) anchors.set(id,id)
   content.push(...importedNotes)
   function remap(n: DocNode) {
@@ -196,16 +202,16 @@ export function readMarkdown(input: string) {
     if (n.marks) n.marks = n.marks.map(m => {
       const href = m.attrs?.href
       if (m.type === 'link' && typeof href === 'string' && href.startsWith('#b-')) {
-        const mapped = anchors.get(href.slice(3))
-        if (mapped) return {type:'link',attrs:{href:'#b-'+mapped}}
-        warnings.add('文中有未找到目标的块定位链接。')
+        const mapped = remapCopiedHref(href, anchors, {})
+        if (mapped !== href) return {type:'link',attrs:{href:mapped}}
+        if (!anchors.has(href.slice(3).toLowerCase()) && !duplicates.has(href.slice(3).toLowerCase())) warnings.add('文中有未找到目标的块定位链接。')
       }
       return m
     })
     n.content?.forEach(remap)
   }
   content.forEach(remap)
-  return {doc: {type:'doc',content:content.length ? content : [paragraph()]} as DocNode, warnings:[...warnings]}
+  return {doc: {type:'doc',content:content.length ? content : [paragraph()]} as Doc, warnings:[...warnings]}
 }
 export type Resolver = (n: DocNode) => string
 export type Links = (href: string) => string | null
@@ -272,6 +278,10 @@ export function writeMarkdown(doc: DocNode, resolve: Resolver = appAsset, link: 
     }
     return {type:'listItem',checked:n.type==='taskItem' ? !!n.attrs?.checked : null, children}
   }
+  function cellInline(n: DocNode): Md[] {
+    if (n.type === 'text' || n.type === 'hardBreak') return inline(n)
+    return (n.content || []).flatMap(cellInline)
+  }
   function one(n: DocNode): Md {
     const c = n.content || []
     switch(n.type) {
@@ -315,7 +325,8 @@ export function writeMarkdown(doc: DocNode, resolve: Resolver = appAsset, link: 
             const simple = cell.content?.length === 1 && cell.content[0].type === 'paragraph'
             if (!simple) warnings.add('复杂表格单元格在 Markdown 中已展平。')
             for (let i=0; i<cols; i++) occupied[cells.length+i] = r + rows
-            cells.push({type:'tableCell',children:simple ? (cell.content![0].content || []).flatMap(inline) : [txt((cell.content||[]).map(textOf).join(' '))]})
+            const children = (cell.content || []).flatMap((block,i)=>i ? [txt(' '),...cellInline(block)] : cellInline(block))
+            cells.push({type:'tableCell',children})
             for (let i=1;i<cols;i++) blank()
           }
           while (cells.length < occupied.length) blank()

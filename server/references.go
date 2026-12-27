@@ -8,13 +8,22 @@ import (
 )
 
 func (a *App) backlinks(w http.ResponseWriter, r *http.Request) error {
+	params := r.URL.Query()
 	var offset int64
-	if raw := r.URL.Query().Get("offset"); raw != "" {
+	if raw := params.Get("offset"); raw != "" {
 		var err error
 		offset, err = strconv.ParseInt(raw, 10, 32)
 		if err != nil || offset < 0 {
 			return fail(400, "反向引用起始位置无效")
 		}
+	}
+	var block *string
+	if params.Has("blockId") {
+		id := params.Get("blockId")
+		if !validUUID(id) {
+			return fail(400, "反向引用目标无效")
+		}
+		block = &id
 	}
 	// The target may have moved to trash since the workspace loaded. Gate
 	// both ends in the same query, even if the source knows a foreign UUID.
@@ -25,7 +34,10 @@ func (a *App) backlinks(w http.ResponseWriter, r *http.Request) error {
         JOIN pages p ON b.page_id=p.id AND p.owner_id=target.owner_id
         WHERE target.id=$1 AND target.owner_id=$2 AND target.deleted_at IS NULL
           AND p.id<>target.id AND p.deleted_at IS NULL
-        ORDER BY p.title,p.id,b.ordinal LIMIT 51 OFFSET $3`, r.PathValue("id"), ownerID(r), offset)
+          AND ($4::uuid IS NULL OR (
+              EXISTS (SELECT FROM blocks t WHERE t.page_id=target.id AND t.id=$4)
+              AND ('/p/' || target.id || '#b-' || $4::uuid) = ANY(b.linked_blocks)))
+        ORDER BY p.title,p.id,b.ordinal LIMIT 51 OFFSET $3`, r.PathValue("id"), ownerID(r), offset, block)
 	if err != nil {
 		return err
 	}

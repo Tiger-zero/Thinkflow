@@ -23,6 +23,7 @@ func (a *App) createFromTemplate(w http.ResponseWriter, r *http.Request) error {
 		Title      string          `json:"title"`
 		ParentID   json.RawMessage `json:"parentId"`
 		Doc        json.RawMessage `json:"doc"`
+		Preview    *sourcePreview  `json:"preview"`
 	}
 	// Only identifiers and a title travel over this route.
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
@@ -46,29 +47,72 @@ func (a *App) createFromTemplate(w http.ResponseWriter, r *http.Request) error {
 	}
 	// Only immutable input belongs in the fingerprint. The source can change
 	// or disappear after a commit whose acknowledgement the client missed.
-	payload, err := json.Marshal([]any{input.InstanceID, input.SourceID, title, parent})
-	if err != nil {
-		return err
+	if input.Preview != nil && (!input.Preview.valid() || input.Preview.ID != input.SourceID) {
+		return fail(400, "请选择有效的来源页面并确认正文")
 	}
 	return a.commitCreation(w, r, pageCreation{
 		pageMeta: pageMeta{Title: title, ParentID: parent},
-		key:      input.Key, fingerprint: sessionDigest("template-copy-v1:" + string(payload)),
-		sourceID: input.SourceID, instanceID: input.InstanceID,
+		key:      input.Key, fingerprint: creationDigest("template-copy-v1:", input.Preview, input.InstanceID, input.SourceID, title, parent),
+		preview:  input.Preview,
+		sourceID: input.SourceID, scope: requestScope{BaseInstanceID: input.InstanceID},
 	})
 }
 
-// Explicit template selection never falls back to a blank page. Match the
-// full-page read, including the latest committed collaboration checkpoint.
-func readTemplate(ctx context.Context, tx pgx.Tx, owner, sourceID string) (json.RawMessage, error) {
+// Keep the original hash for legacy copies and ordinary creations.
+func creationDigest(prefix string, preview *sourcePreview, fields ...any) string {
+	if preview != nil {
+		fields = append(fields, preview)
+	}
+	payload, _ := json.Marshal(fields)
+	return sessionDigest(prefix + string(payload))
+}
+
+type sourcePreview struct {
+	ID       string `json:"id"`
+	Version  int    `json:"version"`
+	Revision string `json:"revision"`
+	Personal bool   `json:"personal"`
+}
+
+func (p sourcePreview) valid() bool {
+	return validUUID(p.ID) && p.Version > 0 && len(p.Revision) == 64
+}
+
+// Serialize preview validation with personal saves and room commits. Read
+// live_documents in a separate statement after acquiring the page lock:
+// pending edits can change while the archived version stays the same.
+func (page *pageCreation) readTemplate(ctx context.Context, tx pgx.Tx, owner string) (json.RawMessage, error) {
+	id := page.sourceID
+	if p := page.preview; p != nil {
+		id = p.ID
+		var version int
+		var personal bool
+		err := tx.QueryRow(ctx, `SELECT head_version,is_template FROM pages
+			WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL FOR SHARE`, id, owner).Scan(&version, &personal)
+		if err != nil {
+			return nil, pageError(err)
+		}
+		if p.Version != version || (p.Personal && !personal) {
+			return nil, fail(409, "来源页面已变化，请刷新预览后再创建")
+		}
+	}
 	var raw json.RawMessage
-	err := tx.QueryRow(ctx, "SELECT COALESCE(d.pending,v.doc)"+currentPage+
-		" WHERE p.id=$1 AND p.owner_id=$2 AND p.deleted_at IS NULL", sourceID, owner).Scan(&raw)
-	return raw, pageError(err)
+	var pending bool
+	err := tx.QueryRow(ctx, "SELECT COALESCE(d.pending,v.doc),d.pending IS NOT NULL"+currentPage+
+		" WHERE p.id=$1 AND p.owner_id=$2 AND p.deleted_at IS NULL", id, owner).Scan(&raw, &pending)
+	if err != nil {
+		return nil, pageError(err)
+	}
+	// Legacy previews have only a head version and cannot attest to live edits.
+	if p := page.preview; p != nil && ((p.Revision == "" && pending) || (p.Revision != "" && p.Revision != sessionDigest(string(raw)))) {
+		return nil, fail(409, "来源页面已变化，请刷新预览后再创建")
+	}
+	return raw, nil
 }
 
 // Allocate every block ID before resolving forward links and nested anchors.
 // Daily notes and explicit copies share this transformation, not their fallback.
-func cloneTemplateDoc(raw json.RawMessage, sourceID string) (document, error) {
+func cloneTemplateDoc(raw json.RawMessage, sourceID, origin string) (document, error) {
 	var root editorNode
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return document{}, err
@@ -91,7 +135,7 @@ func cloneTemplateDoc(raw json.RawMessage, sourceID string) (document, error) {
 		for _, mark := range n.Marks {
 			href, _ := mark.Attrs["href"].(string)
 			page, block, found := strings.Cut(href, "#b-")
-			if mark.Type == "link" && found && (page == "" || strings.EqualFold(page, "/p/"+sourceID)) {
+			if mark.Type == "link" && found && sourcePagePath(page, sourceID, origin) {
 				if target, ok := ids[strings.ToLower(block)]; ok {
 					mark.Attrs["href"] = "#b-" + target
 				}
@@ -103,4 +147,17 @@ func cloneTemplateDoc(raw json.RawMessage, sourceID string) (document, error) {
 	}
 	relink(&root)
 	return inspectTree(root, nil, false, false)
+}
+
+// Only literal paths may alias this page. Keep credentials, query strings,
+// other hosts and normalized routes intact, matching web/links.ts.
+func sourcePagePath(page, id, origin string) bool {
+	if page == "" {
+		return true
+	}
+	if origin != "" && len(page) > len(origin) && strings.EqualFold(page[:len(origin)], origin) {
+		page = page[len(origin):]
+	}
+	target, ok := strings.CutPrefix(page, "/p/")
+	return ok && strings.EqualFold(target, id)
 }

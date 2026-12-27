@@ -19,13 +19,20 @@ let browser,tab
 try{
   await json(await api.post('/api/login',{data:{username,password}}))
   const title='交换验收-'+randomUUID().slice(0,6)
-  const head=randomUUID()
+  const head=randomUUID(),nested=randomUUID()
   const origin=new URL(baseURL).origin
   const other=origin+'/p/'+randomUUID()+'#b-'+head
+  const originalFile=await json(await api.post('/api/assets',{multipart:{
+    file:{name:'安装.txt',mimeType:'text/plain',buffer:Buffer.from('附件原文')},
+  }}))
   const initial={type:'doc',content:[
     {type:'heading',attrs:{level:2,id:head},content:[{type:'text',text:'图片安装'}]},
     {type:'paragraph',attrs:{id:randomUUID()},content:[{type:'text',text:'定位标题'}]},
+    {type:'paragraph',attrs:{id:randomUUID()},content:[{type:'text',text:'阅读模式'}]},
     {type:'paragraph',attrs:{id:randomUUID()},content:[{type:'text',text:'跨页',marks:[{type:'link',attrs:{href:other}}]}]},
+    {type:'blockquote',attrs:{id:randomUUID()},content:[{type:'paragraph',attrs:{id:nested},content:[{type:'text',text:'引用内的原文'}]}]},
+    {type:'paragraph',attrs:{id:randomUUID()},content:[{type:'text',text:'查看原文',marks:[{type:'link',attrs:{href:'#b-'+nested}}]}]},
+    {type:'attachment',attrs:{id:randomUUID(),assetId:originalFile.id,name:'安装.txt'}},
   ]}
   const {id}=await json(await api.post('/api/pages',{data:{title,doc:initial}}))
   pages.push(id)
@@ -43,17 +50,28 @@ try{
   await tab.getByText('已复制块链接。').waitFor()
   const copied=await tab.evaluate(()=>navigator.clipboard.readText())
   assert.equal(copied,origin+'/p/'+id+'#b-'+head)
-  await editor.locator('p').first().click()
-  await tab.keyboard.press('End')
-  await tab.keyboard.press('Shift+Home')
-  await tab.getByRole('button',{name:'插入链接',exact:true}).click()
-  await tab.getByLabel('链接地址').fill(copied)
-  await tab.getByRole('button',{name:'应用',exact:true}).click()
-  // Keep copied same-site links portable across a NAS hostname change,
-  // while still navigating to the exact page and paragraph from the clipboard.
-  const linked = editor.locator('a[href="/p/'+id+'#b-'+head+'"]')
-  await linked.waitFor()
-  assert.equal(await linked.evaluate(a=>a.href),copied)
+  const reading=origin+'/p/'+id+'?mode=read#b-'+head
+  for(const [label,href] of [['定位标题',copied],['阅读模式',reading]]) {
+    await editor.getByText(label,{exact:true}).click()
+    await tab.keyboard.press('End')
+    await tab.keyboard.press('Shift+Home')
+    await tab.getByRole('button',{name:'插入链接',exact:true}).click()
+    await tab.getByLabel('链接地址').fill(href)
+    await tab.getByRole('button',{name:'应用',exact:true}).click()
+    // Same-site page URLs are stored as portable paths unless they carry query parameters.
+    const stored=href===copied ? '/p/'+id+'#b-'+head : href
+    const linked=editor.locator('a[href="'+stored+'"]')
+    await linked.waitFor()
+    assert.equal(await linked.evaluate(a=>a.href),href)
+  }
+  // A query URL must reach the browser intact. Stop native navigation after the editor handles the click.
+  const intercepted=await editor.locator('a[href="'+reading+'"]').evaluate(a=>{
+    let handled
+    document.addEventListener('click',e=>{handled=e.defaultPrevented;e.preventDefault()},{once:true})
+    a.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,ctrlKey:true}))
+    return handled
+  })
+  assert.equal(intercepted,false,'带参数的完整地址不应被编辑器截成锚点')
   await editor.locator('p').first().click()
   await tab.keyboard.press('End')
   const chooser=tab.waitForEvent('filechooser')
@@ -74,17 +92,23 @@ try{
     assert.equal(await file.failure(),null)
     return readFile(await file.path())
   }
-  const markdown=await exportFile('下载 Markdown'),zip=await exportFile('下载图文 ZIP')
+  const markdown=await exportFile('下载 Markdown')
+  await tab.locator('.exchange').getByRole('status').filter({hasText:'顶层块定位'}).waitFor()
+  const zip=await exportFile('下载图文 ZIP')
+  const originalNested=origin+'/p/'+id+'#b-'+nested
+  assert.ok(markdown.toString().includes('[查看原文]('+originalNested+')'))
   assert.ok(markdown.toString().includes('图片安装'))
   assert.ok(markdown.toString().includes('[定位标题](#b-'+head+')'))
+  assert.ok(markdown.toString().includes('[阅读模式]('+reading+')'))
   assert.ok(markdown.toString().includes(other))
   const archive=unzipSync(zip)
   const manifest=JSON.parse(strFromU8(archive['manifest.json']))
-  assert.equal(manifest.assets.length,1)
+  assert.equal(manifest.assets.length,2)
   assert.deepEqual(Buffer.from(archive[manifest.assets[0].path]),png)
   async function importFile(buffer,name,mimeType,preview){
     if(!await tab.locator('.exchange').isVisible()) await openExchange()
     await tab.getByLabel('选择导入文件').setInputFiles({buffer,name,mimeType})
+    if(name.endsWith('.zip')) await tab.locator('.exchange-preview').getByText(/顶层块定位/).waitFor()
     await tab.getByLabel('新文档标题').fill(title+'-'+name)
     if(preview) assert.match(await tab.locator('.exchange-preview blockquote').textContent(),preview)
     const created=tab.waitForResponse(r=>new URL(r.url()).pathname==='/api/pages' && r.request().method()==='POST')
@@ -94,14 +118,54 @@ try{
     await tab.waitForURL('**/p/'+page.id)
     return json(await api.get('/api/pages/'+page.id))
   }
+  let attempts=0
+  const checked=[]
+  tab.on('request',request=>{
+    if(request.method()==='HEAD' && request.url().startsWith(origin+'/api/assets/')) checked.push(request.url())
+  })
+  await tab.route('**/api/assets',route=>{
+    if(++attempts===2) return route.fulfill({status:503,json:{message:'模拟第二项上传中断'}})
+    return route.continue()
+  })
+  await tab.getByLabel('选择导入文件').setInputFiles({buffer:zip,name:'中断.zip',mimeType:'application/zip'})
+  await tab.getByRole('button',{name:'确认导入',exact:true}).click()
+  await tab.locator('.exchange').getByRole('alert').filter({hasText:'模拟第二项上传中断'}).waitFor()
+  await tab.reload()
+  await editor.locator('h2').waitFor()
   const fromZip=await importFile(zip,'图文包.zip','application/zip')
   await editor.locator('img').evaluate(img=>img.decode())
   const restoredImage=fromZip.doc.content.find(n=>n.type==='image')
+  assert.equal(attempts,3,'重选同一包只重传中断的附件')
+  assert.deepEqual(checked,[origin+restoredImage.attrs.src])
+  const restoredNote=fromZip.doc.content.find(n=>n.type==='attachment')
+  assert.notEqual(restoredNote.attrs.assetId,originalFile.id)
+  assert.equal(await (await api.get('/api/assets/'+restoredNote.attrs.assetId)).text(),'附件原文')
+  const remaining=await tab.evaluate(()=>new Promise((resolve,reject)=>{
+    const open=indexedDB.open('thinkflow-workspace')
+    open.onerror=()=>reject(open.error)
+    open.onsuccess=()=>{
+      const keys=open.result.transaction('items').objectStore('items').getAllKeys()
+      keys.onsuccess=()=>resolve(keys.result.filter(key=>typeof key==='string' && key.includes('/import-zip/')).length)
+      keys.onerror=()=>reject(keys.error)
+      open.result.close()
+    }
+  }))
+  assert.equal(remaining,0,'已确认建页后应清除该包上传进度')
   assert.notEqual(restoredImage.attrs.assetId,manifest.assets[0].id)
   const download=await api.get(restoredImage.attrs.src)
   assert.ok(download.ok())
   assert.deepEqual(await download.body(),png)
-  assert.equal(fromZip.doc.content.find(n=>n.type==='paragraph').content[0].marks[0].attrs.href,'#b-'+fromZip.doc.content[0].attrs.id)
+  const zipAnchor='#b-'+fromZip.doc.content[0].attrs.id
+  assert.equal(fromZip.doc.content.find(n=>n.type==='paragraph').content[0].marks[0].attrs.href,zipAnchor)
+  assert.equal(await editor.getByText('阅读模式',{exact:true}).getAttribute('href'),reading)
+  await editor.locator('a[href="'+zipAnchor+'"]').click({modifiers:['Control']})
+  await tab.waitForURL('/p/'+fromZip.id+zipAnchor)
+  const newNested=fromZip.doc.content.find(n=>n.type==='blockquote').content[0].attrs.id
+  assert.notEqual(newNested,nested)
+  const nestedLink=editor.getByText('查看原文',{exact:true})
+  assert.equal(await nestedLink.getAttribute('href'),'#b-'+newNested)
+  await nestedLink.click({modifiers:['Control']})
+  await tab.waitForURL('/p/'+fromZip.id+'#b-'+newNested)
   const foreign='https://example.org/p/'+id+'#b-'+head
   const extra=['[![Build](https://example.org/status.png)](https://example.org/build)',
     '> <script>omit()</script>', '[跨站]('+foreign+')'].join('\n\n')
@@ -110,13 +174,16 @@ try{
   assert.notEqual(fromMd.doc.content[0].attrs.id,head)
   const marks=label=>fromMd.doc.content.flatMap(n=>n.content || []).find(n=>n.text===label).marks
   assert.deepEqual(marks('Build'),[{type:'link',attrs:{href:'https://example.org/build'}}])
-  assert.equal(fromMd.doc.content.find(n=>n.type==='blockquote').content[0].type,'paragraph')
+  assert.equal(fromMd.doc.content.findLast(n=>n.type==='blockquote').content[0].type,'paragraph')
   const anchor='#b-'+fromMd.doc.content[0].attrs.id
   assert.equal(marks('定位标题')[0].attrs.href,anchor)
+  assert.equal(marks('阅读模式')[0].attrs.href,reading)
   assert.equal(marks('跨页')[0].attrs.href,other)
+  assert.equal(marks('查看原文')[0].attrs.href,originalNested)
   assert.equal(marks('跨站')[0].attrs.href,foreign)
   await editor.locator('a[href="'+anchor+'"]').click({modifiers:['Control']})
   await tab.waitForURL('/p/'+fromMd.id+anchor)
+  console.log('PASS 第二个附件上传中断，刷新并重选同包后核验和复用首项，完成建页后清理上传进度')
   console.log('PASS Markdown 徽章及过滤 HTML 后的空引用可建页，复制的块链接随新页重定位，跨页与跨站链接保留')
   console.log('PASS 页面内上传 PNG、下载 Markdown/图文 ZIP、核对下载内容、ZIP/Markdown 预览并创建新文档、读回像素文件及包内定位链接。')
 

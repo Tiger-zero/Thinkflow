@@ -337,6 +337,17 @@ kbd {
     transition: opacity 140ms ease-out;
   }
 }
+.ws-top-tools .ws-protected {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  background: var(--ws-tint);
+  color: var(--ws-active);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.ws-top-tools .ws-protected:hover { background: var(--ws-hover) }
 .ws-top-tools button[aria-pressed=true] {
   color: var(--ws-active);
   background: var(--ws-tint);
@@ -663,6 +674,8 @@ main.ws-loading, .ws-login { min-height: 100dvh }
   .ws-topbar { height: 48px; gap: 3px; padding: 0 7px }
   .ws-topbar .ws-icon { height: 40px; width: clamp(34px, 10vw, 42px) }
   .ws-doc-heading { padding-bottom: 18px }
+  .ws-protected span { display: none }
+  .ws-top-tools .ws-protected { height: 40px; width: clamp(34px, 10vw, 42px); justify-content: center }
   .ws-crumb:has(strong) > :not(strong) { display: none }
   .ws-crumb strong { font-size: 14px }
   .ws-actions { display: flex }

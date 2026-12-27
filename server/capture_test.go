@@ -48,3 +48,30 @@ func TestCaptureAndChildRetry(t *testing.T) {
 		t.Fatal("shared page changed")
 	}
 }
+
+func TestNamedReadersExcludePrivateTargets(t *testing.T) {
+	a := testApp(t)
+	owner, reader := shareUser(t, a), shareUser(t, a)
+	owner.enable(t, true)
+	id := owner.create(t, "private", nil)
+	grant := owner.grant(t, id, reader)
+	target := "pages/" + id + "?private=1"
+	note := M{"key": uuid.NewString(), "page": id, "instance": owner.instance, "kind": "text", "text": "private note"}
+	check := func(want bool) {
+		t.Helper()
+		list := parsePageResult[[]M](t, owner.call(t, "GET", "capture", nil, 200))
+		if len(list) != 1 || list[0]["id"] != id || list[0]["shared"] != want {
+			t.Fatal("wrong private target flag")
+		}
+	}
+	check(true)
+	owner.call(t, "GET", target, nil, 404)
+	owner.call(t, "POST", "capture", note, 409)
+	if strings.Contains(string(reader.call(t, "GET", "shared/"+grant, nil, 200)), "private note") {
+		t.Fatal("capture leaked into a grant")
+	}
+	owner.call(t, "DELETE", "sharing/"+grant, owner.scoped(M{}), 204)
+	check(false)
+	owner.call(t, "GET", target, nil, 200)
+	owner.call(t, "POST", "capture", note, 200)
+}

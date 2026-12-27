@@ -1,5 +1,5 @@
 import type { Node as PMNode } from '@tiptap/pm/model'
-import type { Doc } from '../data'
+import type { Doc, ParagraphPatch } from '../model'
 
 // The path identifies the parent of a contiguous splice. Plain typing inside
 // a list or table replaces just the text block, not the whole list or table.
@@ -7,10 +7,10 @@ export type BlockEdit = { path?: number[]; from: number; removed: number; blocks
 
 // applyEdit preserves object identity outside the changed branch. Compare once
 // at flush time; reorders, nested edits and restored drafts use a full save.
-export function paragraphPatch(base: Doc, next: Doc) {
+export function paragraphPatch(base: Doc, next: Doc): ParagraphPatch | undefined {
   const count = base.content.length
   if (count !== next.content.length) return
-  const paragraphs: {index: number, block: Doc['content'][number]}[] = []
+  const paragraphs: ParagraphPatch['paragraphs'] = []
   for (let index = 0; index < count; index++) {
     const old = base.content[index], block = next.content[index]
     if (old === block) continue

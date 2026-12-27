@@ -1,5 +1,6 @@
 import {useEffect, useLayoutEffect, useRef, useState, type MouseEvent} from 'react'
 import type {Snapshot} from './data'
+import {resolveReference} from './links'
 import {loadPage, onDenied} from './pageCache'
 import {Tool} from './Controls'
 import {feature} from './feature'
@@ -66,11 +67,8 @@ export default function ReferencePane({target, userId, mobile, close, back, swap
     if (!a || a.hasAttribute('download')) return
     e.preventDefault()
     const href = a.getAttribute('href') || ''
-    if (href.startsWith('#b-')) return onReference(id, href.slice(3))
-    if (a.origin === location.origin && !a.search && /^\/p\/[a-f\d-]{36}$/i.test(a.pathname) &&
-      (!a.hash || /^#b-[a-f\d-]{36}$/i.test(a.hash))) {
-      return onReference(a.pathname.slice(3), a.hash.slice(3) || undefined)
-    }
+    const target=resolveReference(href,id,location.origin)
+    if (target) return onReference(target.pageId,target.blockId)
     if (['http:', 'https:', 'mailto:'].includes(a.protocol)) window.open(a.href, '_blank', 'noopener,noreferrer')
   }
   const body = <>

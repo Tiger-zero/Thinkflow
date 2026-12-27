@@ -5,7 +5,8 @@ import { NodeSelection, Plugin, PluginKey } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { HttpError, type Page } from '../data'
 import { loadPage, onDenied } from '../pageCache'
-import { hostedImage, validHref } from './schema'
+import { hostedImage } from './schema'
+import { resolveReference } from '../links'
 import { blockOffset } from './sections'
 import { Icon } from './icons'
 import OcrPanel from './OcrPanel'
@@ -23,24 +24,15 @@ type Props = {
 type Reference = { id: string, block?: string }
 type Target = { anchor: HTMLElement, ref: Reference } | HTMLImageElement
 
-function internal(href: string) {
-  if (!href) return
-  let url: URL
-  try { url = new URL(href, location.href) } catch { return }
-  if (url.origin !== location.origin || url.search || !url.pathname.startsWith('/p/')) return
-  if (!validHref(url.pathname + url.hash)) return
-  return { id: url.pathname.slice(3).toLowerCase(), block: url.hash.slice(3) || undefined }
-}
-
 // In reading mode, links must still open on a single tap. Provide separate
 // focusable controls without altering the document, clipboard or saved JSON.
 const controls = new PluginKey<DecorationSet>('reader-previews')
-function readerControls(doc: Node) {
+function readerControls(doc: Node, pageId:string) {
   const widgets: Decoration[] = []
   doc.descendants((node, pos, parent, index) => {
     const image = node.type.name === 'image' && hostedImage(node.attrs.src)
     const link = node.marks.find(m => m.type.name === 'link')
-    if (!image && (!link || !internal(link.attrs.href) || link.isInSet(parent?.maybeChild(index + 1)?.marks ?? []))) return
+    if (!image && (!link || !resolveReference(link.attrs.href,pageId,location.origin) || link.isInSet(parent?.maybeChild(index + 1)?.marks ?? []))) return
     widgets.push(Decoration.widget(pos + node.nodeSize, () => {
       const button = document.createElement('button')
       button.type = 'button'
@@ -55,7 +47,7 @@ function readerControls(doc: Node) {
 }
 
 function findBlock(node: JSONContent, id: string): JSONContent | undefined {
-  if (node.attrs?.id === id) return node
+  if (node.attrs?.id?.toLowerCase() === id) return node
   for (const child of node.content ?? []) {
     const result = findBlock(child,id)
     if (result) return result
@@ -203,7 +195,7 @@ function Lightbox({source, close}: {source: HTMLImageElement, close: () => void}
 }
 
 export default function Previews(props: Props) {
-  const {editor, readOnly} = props
+  const {editor, readOnly, pageId} = props
   const [target, setTarget] = useState<Target>()
   const [image, setImage] = useState<HTMLImageElement>()
   const timer = useRef(0)
@@ -218,13 +210,13 @@ export default function Previews(props: Props) {
     editor.registerPlugin(new Plugin<DecorationSet>({
       key: controls,
       state: {
-        init: (_, state) => readerControls(state.doc),
-        apply: (tr, old) => tr.docChanged ? readerControls(tr.doc) : old,
+        init: (_, state) => readerControls(state.doc,pageId),
+        apply: (tr, old) => tr.docChanged ? readerControls(tr.doc,pageId) : old,
       },
       props: { decorations: state => controls.getState(state) },
     }))
     return () => { editor.unregisterPlugin(controls) }
-  }, [editor, readOnly])
+  }, [editor, readOnly, pageId])
 
   useEffect(() => {
     if (!editor) return
@@ -232,8 +224,8 @@ export default function Previews(props: Props) {
     function reference(el: Element, delay = 0) {
       const anchor = el.closest<HTMLElement>('a[href],button.editor-view-link')
       if (!anchor || !dom.contains(anchor)) return
-      const ref = internal(anchor.dataset.preview ?? anchor.getAttribute('href') ?? '')
-      if (ref) show({anchor, ref}, delay)
+      const ref = resolveReference(anchor.dataset.preview ?? anchor.getAttribute('href') ?? '',pageId,location.origin)
+      if (ref) show({anchor, ref:{id:ref.pageId,block:ref.blockId}}, delay)
       return !!ref
     }
     function enter(e: PointerEvent) {
@@ -295,7 +287,7 @@ export default function Previews(props: Props) {
       editor.off('update', close)
       window.clearTimeout(timer.current)
     }
-  }, [editor, readOnly, show, close])
+  }, [editor, readOnly, pageId, show, close])
 
   useEffect(() => {
     if (!target || image) return

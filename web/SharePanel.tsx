@@ -75,6 +75,7 @@ export default function SharePanel({pageId, title, quote, blockId, discussion, o
     {!grant && !error && <p role="status">正在检查分享权限…</p>}
     {grant && tab === tabs[0] && <div className="share-pane">
       <p>仅分享本页最新正文和其中的附件。子页面、引用来源、历史版本和工作区保持私密。</p>
+      <p className="share-hint">这里仅管理免登录链接。指定账号的授权请到「只读分享」单独撤销。</p>
       <fieldset disabled={pending || !!confirm}>
         <legend>获得链接的人无需登录</legend>
         {(['read','write'] as const).map(mode => <label key={mode} className="share-choice">

@@ -42,8 +42,7 @@ const backupDenied = "仅站点管理员可管理整站备份"
 func (a *App) registerBackups(mux *http.ServeMux) {
 	register := func(pattern string, fn handler) {
 		mux.HandleFunc(pattern, a.handle(func(w http.ResponseWriter, r *http.Request) error {
-			var allowed bool
-			err := a.db.QueryRow(r.Context(), "SELECT EXISTS (SELECT 1 FROM backup_settings WHERE admin_id=$1)", ownerID(r)).Scan(&allowed)
+			allowed, err := isAdmin(r.Context(), a.db, ownerID(r))
 			if err != nil {
 				return err
 			}
@@ -109,12 +108,8 @@ func (a *App) setBackupPolicy(w http.ResponseWriter, r *http.Request) error {
 		if !acquired {
 			return fail(409, errBackupBusy.Error())
 		}
-		var valid bool
-		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name=$1)", p.TimeZone).Scan(&valid); err != nil {
+		if err := checkTimeZone(ctx, tx, p.TimeZone); err != nil {
 			return err
-		}
-		if !valid {
-			return fail(400, "请选择有效的时区")
 		}
 		updated, err := tx.Exec(ctx, `UPDATE backup_settings SET enabled=$2,scheduled_time=$3,time_zone=$4,keep_days=$5
             WHERE admin_id=$1`, ownerID(r), *p.Enabled, p.Time, p.TimeZone, p.KeepDays)

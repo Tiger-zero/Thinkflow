@@ -95,7 +95,8 @@ func indexChanges(prev, current []indexedBlock) []blockChange {
 			return nil
 		}
 		if a.Image != b.Image || a.Checked != b.Checked || a.TaskState != b.TaskState ||
-			a.TaskDate != b.TaskDate || a.Body != b.Body || !slices.Equal(a.LinkedPages, b.LinkedPages) {
+			a.TaskDate != b.TaskDate || a.Body != b.Body || !slices.Equal(a.LinkedPages, b.LinkedPages) ||
+			!slices.Equal(a.LinkedBlocks, b.LinkedBlocks) {
 			if len(changes) >= 64 {
 				return nil
 			}

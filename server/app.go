@@ -120,6 +120,9 @@ func applyMigrations(ctx context.Context, tx pgx.Tx) error {
 	if incompatible {
 		return errors.New("检测到旧版数据库，Thinkflow 需要独立的新项目和空目录。原库未修改。")
 	}
+	if err := bridgeWorkSchema(ctx, tx); err != nil {
+		return err
+	}
 	names, err := fs.Glob(migrations.SQL, "*.sql")
 	if err != nil {
 		return err

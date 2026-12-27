@@ -1,5 +1,6 @@
 import {useEffect, useRef, useState} from 'react'
 import {api} from '../data'
+import {useReadingProtection} from '../reading'
 import './ocr-panel.css'
 
 const limit=20000
@@ -28,6 +29,7 @@ async function pixels(image:HTMLImageElement) {
 }
 
 export default function OcrPanel({image,id,close}:{image:HTMLImageElement;id:string;close:()=>void}) {
+  const protectedMode=useReadingProtection()
   const path='assets/'+id+'/text'
   const [state,setState]=useState<State>('loading')
   const [status,setStatus]=useState('正在读取已保存的文字…')
@@ -90,6 +92,7 @@ export default function OcrPanel({image,id,close}:{image:HTMLImageElement;id:str
     return ()=>{active=false;stop()}
   },[path])
   async function save() {
+    if (protectedMode) return
     setState('saving')
     setStatus('正在保存…')
     try {
@@ -105,10 +108,10 @@ export default function OcrPanel({image,id,close}:{image:HTMLImageElement;id:str
   return <section aria-label="图片文字" className="ocr-panel">
     <header>
       <strong>识别文字</strong>
-      <span>图片在本机识别，确认后仅保存到你的搜索索引。</span>
+      <span>{protectedMode?'阅读保护期间可以复制识别结果。':'图片在本机识别，确认后仅保存到你的搜索索引。'}</span>
       <button type="button" onClick={close} disabled={state==='saving'}>返回图片</button>
     </header>
-    <textarea aria-label="校对图片文字" value={text} onChange={e=>setText(e.target.value)}
+    <textarea readOnly={protectedMode} aria-label="校对图片文字" value={text} onChange={e=>setText(e.target.value)}
       placeholder="支持简体中文、英文和数字，可手动校对。清空后保存可移除索引。"
       disabled={state!=='ready'} rows={4} spellCheck={false}/>
     <footer>
@@ -116,7 +119,7 @@ export default function OcrPanel({image,id,close}:{image:HTMLImageElement;id:str
       {state==='busy' && <button type="button" onClick={cancel}>取消识别</button>}
       {(state==='ready' || state==='saving') && <>
         <button type="button" disabled={state!=='ready'} onClick={recognize}>重新识别</button>
-        <button type="button" onClick={save} disabled={state!=='ready' || length>limit || text.trim()===saved}>
+        <button type="button" onClick={save} disabled={protectedMode || state!=='ready' || length>limit || text.trim()===saved}>
           {text.trim() || !saved?'保存文字':'清除文字'}
         </button>
       </>}

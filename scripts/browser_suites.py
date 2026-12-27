@@ -6,13 +6,13 @@ import os
 # two calendar scenarios (daily, quick-note) in different disposable accounts.
 SUITES = {
     'core': (
-        'workspace', 'exchange', 'contents', 'templates', 'outline-ui', 'previews',
-        'reading', 'daily', 'realtime', 'knowledge', 'planner', 'reading-extras', 'longdoc',
+        'workspace', 'exchange', 'page-creation', 'contents', 'templates', 'outline-ui', 'previews',
+        'reading', 'daily', 'named-sharing', 'account-reading', 'realtime', 'knowledge', 'planner', 'reading-extras', 'longdoc',
     ),
     'features': (
         'save-safety', 'upload-queue', 'quick-note', 'share-preview', 'editor-actions',
         'editor-lists', 'reading-next', 'form-tools', 'task-planning', 'editor-range',
-        'offline-library', 'editor-embeds', 'footnotes', 'mind-map',
+        'offline-library', 'paragraph-history', 'editor-embeds', 'footnotes', 'mind-map',
     ),
 }
 

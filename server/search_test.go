@@ -52,6 +52,15 @@ func TestSearchSubtree(t *testing.T) {
 		t.Fatal("expected grandchild to fall outside the workspace cap")
 	}
 	path := search + "&root=" + root
+	for _, scope := range []string{"&scope=body&rootId=", "&kind=body&root="} {
+		hits := parsePageResult[[]searchHit](t, c.call(t, "GET", search+scope+root, nil, 200))
+		if len(hits) != 1 || hits[0].PageID != leaf.ID || hits[0].BlockID == nil {
+			t.Fatal("expected only the scoped body match", hits)
+		}
+	}
+	c.call(t, "GET", path+"&rootId="+child, nil, 400)
+	c.call(t, "GET", path+"&scope=invalid", nil, 400)
+	c.call(t, "GET", path+"&scope=body&kind=titles", nil, 400)
 	hits := parsePageResult[[]searchHit](t, c.call(t, "GET", path, nil, 200))
 	if len(hits) != 3 || hits[2].PageID != leaf.ID || hits[2].BlockID == nil {
 		t.Fatal("expected root, child and grandchild body", hits)

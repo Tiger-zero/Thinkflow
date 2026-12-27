@@ -1,4 +1,36 @@
-import { useEffect, useLayoutEffect, type RefObject } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useState, type RefObject } from 'react'
+
+// Nested tools (history, OCR, tree actions) may write outside the editor.
+export const ReadingProtection = createContext(false)
+export const useReadingProtection = () => useContext(ReadingProtection)
+
+// Keep both local formats readable after upgrades. The workspace preference
+// follows navigation and new tabs. Never interrupt a merge or a form that
+// another tab is already editing. Existing page locks still sync across tabs.
+export function useProtectionPreference(userId: string, pageId?: string, readOnly = false) {
+  const key = pageId ? 'thinkflow-protection:' + userId + '/' + pageId : 'thinkflow/' + userId + '/reading'
+  const marker = pageId ? '1' : 'true'
+  const [locked, setLocked] = useState(() => {
+    try { return localStorage.getItem(key) === marker } catch { return false }
+  })
+  const toggle = useCallback(() => {
+    if (readOnly) return
+    setLocked(!locked)
+    try {
+      if (locked) localStorage.removeItem(key)
+      else localStorage.setItem(key, marker)
+    } catch { /* Remain protected in this tab if storage is unavailable. */ }
+  }, [key, marker, locked, readOnly])
+  useEffect(() => {
+    if (!pageId) return
+    const sync = (event: StorageEvent) => {
+      if (event.key === key) setLocked(event.newValue === marker)
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+  }, [key, marker, pageId])
+  return {locked, toggle}
+}
 
 // Reuse the existing tree and outline so expansion, filters and scroll offsets
 // survive opening and closing the drawer, including at a breakpoint.

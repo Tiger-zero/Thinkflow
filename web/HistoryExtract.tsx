@@ -10,7 +10,7 @@ function label(n:Doc['content'][number]):string {
   return n.text??n.attrs?.name??n.attrs?.alt??n.content?.map(label).join(n.type==='paragraph'||n.type==='heading'?'':'\n')??''
 }
 
-export function HistoryExtract({doc,editor,close}:{doc:Doc,editor:Editor|null,close:()=>void}){
+export function HistoryExtract({doc,pageId,editor,close}:{doc:Doc,pageId:string,editor:Editor|null,close:()=>void}){
   const [choice,setChoice]=useState(0)
   const [notice,setNotice]=useState('')
   const block=doc.content[choice]??doc.content[0]
@@ -28,7 +28,7 @@ export function HistoryExtract({doc,editor,close}:{doc:Doc,editor:Editor|null,cl
       const {state,view}=live
       const from=state.selection.$from
       const at=from.depth?from.after(1):from.pos
-      const fragment=duplicateFragment(Fragment.from(state.schema.nodeFromJSON(block)))
+      const fragment=duplicateFragment(Fragment.from(state.schema.nodeFromJSON(block)),{pageId,origin:location.origin})
       const tr=state.tr.insert(at,fragment)
       if(!tr.docChanged)throw Error()
       commitBlock(view,tr)

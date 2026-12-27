@@ -283,6 +283,9 @@ func (a *App) restoreBackup(ctx context.Context, conn *pgx.Conn, id string) erro
 		if err = applyMigrations(ctx, tx); err != nil {
 			return err
 		}
+		if err = resetSharing(ctx, tx); err != nil {
+			return err
+		}
 		// pg_dump omits host-specific compression settings. Reapply the
 		// current policy even if the source already recorded the migration.
 		compression, err := migrations.SQL.ReadFile("019_storage_compression.sql")

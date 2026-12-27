@@ -29,6 +29,10 @@ test('all documented commands rank first, including heading levels and Chinese a
   for (const input of ['/swdt','/naotu','/brainmap','/导图']) assert.equal(first(input), 'mindmap')
   assert.equal(first('/yanshi'), 'present')
   assert.equal(first('/待办'), 'task')
+  for (const alias of ['img','picture','tp']) assert.equal(first('/'+alias), 'image')
+  for (const alias of ['wj','文件','fj']) assert.equal(first('/'+alias), 'file')
+  for (const alias of ['zy','子文档','ym','page']) assert.equal(first('/'+alias), 'page')
+  for (const alias of ['hr','水平线','fgx']) assert.equal(first('/'+alias), 'rule')
   assert.deepEqual(menuOptions(read('/'), new Map()).slice(0, 7).map(o => o.key),
     ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
 })

@@ -259,3 +259,29 @@ func TestTemplateCopyPendingAndAssets(t *testing.T) {
 		t.Fatal("copy side effects or missing index", err)
 	}
 }
+
+func TestTemplateCopySourcePagePaths(t *testing.T) {
+	const id = "abcdef12-3456-4789-8123-000000000001"
+	const origin = "https://nas.example"
+	for _, tc := range []struct {
+		name string
+		path string
+		want bool
+	}{
+		{"fragment", "", true},
+		{"relative", "/p/" + id, true},
+		{"same host", "https://NAS.example/p/ABCDEF12-3456-4789-8123-000000000001", true},
+		{"case-sensitive route", origin + "/P/" + id, false},
+		{"different host", origin + ".invalid/p/" + id, false},
+		{"credentials", "https://user@nas.example/p/" + id, false},
+		{"query", origin + "/p/" + id + "?mode=read", false},
+		{"normalized", origin + "/a/../p/" + id, false},
+		{"other page", origin + "/p/" + uuid.NewString(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sourcePagePath(tc.path, id, origin); got != tc.want {
+				t.Errorf("source path = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

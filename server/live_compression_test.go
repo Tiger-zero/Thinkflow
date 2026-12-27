@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Tiger-zero/New_Level/migrations"
+	"github.com/google/uuid"
 )
 
 // Upgrade a real 017 room in place, without checkpointing its last guest edit.
@@ -29,7 +30,9 @@ func TestLivePendingUpgradeFrom017(t *testing.T) {
 		backupSQL(t, a, string(sql))
 		backupSQL(t, a, "INSERT INTO schema_migrations(name) VALUES($1)", name)
 	}
-	id := newPagesClient(t, a).create(t, "旧协作房间", nil)
+	backupSQL(t, a, "INSERT INTO users(username,password_hash) VALUES('legacy','test')")
+	id := uuid.NewString()
+	seedLegacyPages(t, a, id)
 	state := bytes.Repeat([]byte{0, 255, 42, 1}, 32768)
 	doc := liveDoc(strings.Repeat("访客尚未归档的修改", 5000))
 	backupSQL(t, a, `INSERT INTO live_documents(page_id,seq,state,pending,guest)

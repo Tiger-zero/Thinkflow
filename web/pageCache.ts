@@ -1,4 +1,4 @@
-import { api, cachedPages, HttpError, read, setPagePolicy, store, uuid, type Page, type Snapshot, type User } from './data'
+import { clearOfflineIdentity, api, cachedPages, HttpError, read, setPagePolicy, store, uuid, type Page, type Snapshot, type User } from './data'
 
 export type PageScope = { userId: string, instanceId: string, pageId: string }
 const snapshotKey = (s: PageScope) => s.userId + '/page/' + s.pageId
@@ -113,7 +113,7 @@ export async function acceptPage(s: PageScope, page: Snapshot): Promise<void> {
 export async function endPageSession() {
   session = undefined
   localStorage.removeItem(actorKey)
-  await store([['identity', undefined]]).catch(() => {})
+  await clearOfflineIdentity()
 }
 
 export function beginPageSession(user: User, expire: () => void, warn: () => void, offline = false) {
