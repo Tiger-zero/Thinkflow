@@ -27,11 +27,13 @@ app 容器 · Go 服务
 
 | 服务 | 默认镜像 | 默认持久化目录（宿主机） |
 | --- | --- | --- |
-| `app` | `tiger2896/new_level:latest` | `./data/app/assets`、`./data/app/backups` |
-| `collaboration` | `tiger2896/new_level:collaboration` | 无，正文与协作状态由 Go 存入 PostgreSQL |
-| `postgres` | `tiger2896/new_level:postgres-18.7` | `./data/pgdata` |
+| `app` | [`tiger2896/new_level:latest`](https://hub.docker.com/r/tiger2896/new_level) | `./data/app/assets`、`./data/app/backups` |
+| `collaboration` | [`tiger2896/new_level:collaboration`](https://hub.docker.com/r/tiger2896/new_level/tags?name=collaboration) | 无，正文与协作状态由 Go 存入 PostgreSQL |
+| `postgres` | [`tiger2896/new_level:postgres-18.7`](https://hub.docker.com/r/tiger2896/new_level/tags?name=postgres-18.7) | `./data/pgdata` |
 
-默认模板使用 `latest`、`collaboration` 和 `postgres-18.7`，三个镜像可以独立更新。要复现某次发布，请使用该次 GitHub Actions 生成的 `thinkflow-compose`。包内只有一份 Compose 文件，记录了每个服务的来源标签和镜像摘要。复用的镜像保留原有提交 SHA。目录权限、密码配置与恢复步骤见 [NAS 部署手册](deploy.md)。
+[应用镜像](../Dockerfile)基于 Debian Slim，包含嵌入前端资源的 Go 程序和 PostgreSQL 18.7 客户端。应用准备好目录权限后切换到普通账号。[协作镜像](../collaboration/Dockerfile)使用 Node.js 24，以非 root 用户运行 Hocuspocus。
+
+三个镜像可以独立更新。要[复现某次发布](release.md#如何复现一次发布)，请使用对应 GitHub Actions 生成的 `thinkflow-compose`，其中记录了各服务的来源标签和镜像摘要。目录权限、密码配置与恢复步骤见 [NAS 部署手册](deploy.md)。
 
 ## 2. 技术选型
 
@@ -63,10 +65,11 @@ app 容器 · Go 服务
 **普通页面**
 
 1. **编辑正文。** Tiptap 使用 ProseMirror 文档树组织标题、段落、列表和表格。每个内容块都有独立 UUID，移动章节后仍可通过块链接定位。
-2. **暂存草稿。** 浏览器将本机草稿和编辑记录写入 IndexedDB。网络中断时，可继续编辑已缓存的页面。待上传文件单独暂存。
-3. **提交版本。** Go 服务验证文档结构，核对站点实例、基线版本和请求幂等键。遇到版本冲突时保留本机草稿，允许对照合并或另存。
+2. **暂存草稿。** 浏览器将本机草稿和编辑记录写入 IndexedDB。列表和表格中的普通输入按段落记录，结构变化按最终文档核对。网络中断时，可继续编辑已缓存的页面。待上传文件单独暂存。
+3. **提交版本。** 仅修改少量已有顶层段落时，浏览器发送变更段落及原块 ID。结构变化和嵌套编辑提交整页。跨页待办只发送目标 ID 和选中的字段。Go 在同一事务中核对站点实例、基线版本和幂等键，应用变更并保存完整历史。
 4. **持久化与检索。** `pages` 保存页面层级与当前版本号，`page_versions.doc` 保存 JSONB 快照，`blocks` 保存块 ID、顺序、类型和可检索文本。三个及以上字符的查询可利用三元组索引，一两个字符的查询使用子串匹配。
-5. **恢复数据。** 单页误改可从版本历史找回。迁移整站时，应使用包含数据库和附件的整站备份。本机尚未提交的草稿不在整站备份内。
+5. **确认与重试。** 保存提示独立订阅状态。回执丢失后重试时，若服务器已有更新且本机没有新输入，编辑器显示最新正文。若有新输入，保留草稿并提示对照。版本冲突时可合并或另存。
+6. **恢复数据。** 单页误改可从[版本历史](deploy.md#历史版本保留)找回。[整站备份](deploy.md#3-创建第一次整站备份)包含已提交的正文和附件，不含登录会话和本机草稿。整站恢复后需重新登录，其他实例的草稿和缺少实例标识的草稿需对照合并或另存。
 
 **读写分享页面**
 
@@ -95,6 +98,13 @@ app 容器 · Go 服务
 
 目录块只保存自己的 ID。编辑器根据本页顶层标题生成目录，标题改名、换级或移动时同步刷新。自动编号由浏览器渲染，开关保存在本机，编号不会进入正文、搜索索引或导出文件。
 
+### 定位、附件与导出
+
+- **大纲与检索**　大纲通过二分查找定位当前标题。需要重建块定位和搜索索引时，在部署目录执行 `docker compose exec app thinkflow reindex`。
+- **上传与恢复**　多批文件按顺序上传，单个文件失败后可以单独重试，后续文件继续处理。回收站恢复页面时优先使用原位置，同级页面遇到排序冲突时依次顺延。
+- **最近图片**　Go 在鉴权后按需生成最长边 320 像素的缩略图，只在内存中缓存。插入、放大、识别文字和导出仍使用原图。
+- **多页资料包**　在线导出已保存页面时，浏览器生成 HTML，Go 校验页面和附件归属并流式打包。未保存草稿、离线导出和超过请求上限的目录由浏览器打包，所选子页和附件需可读取。详见[页面树资料包](exchange.md#页面树资料包)。
+
 ## 4. 代码与文档入口
 
 | 想了解的内容 | 入口 |
@@ -104,4 +114,5 @@ app 容器 · Go 服务
 | 草稿和离线访问 | [浏览器数据层](../web/data.ts) · [静态资源缓存](../public/sw.js) |
 | API 和持久化 | [HTTP 路由](../server/http.go) · [文档校验](../server/document.go) · [数据库表和索引](../migrations/001_thinkflow.sql) |
 | 文件、导入导出和备份 | [附件服务](../server/assets.go) · [文档交换说明](exchange.md) · [备份与恢复](deploy.md) |
-| 构建、测试和发布 | [开发与验收](../README.md) · [发布工作流](../.github/workflows/dockerhub.yml) |
+| 分享与协作 | [协作与断线恢复](realtime.md) · [功能对照和权限范围](wolai-feature-map.md) |
+| 构建、测试和发布 | [开发历程与验收](development.md) · [构建与发布](release.md) · [发布工作流](../.github/workflows/dockerhub.yml) |
