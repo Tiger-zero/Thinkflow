@@ -36,6 +36,7 @@ type collaboration struct {
 	mu      sync.Mutex
 	grants  map[string]liveGrant
 	indexes []roomIndex
+	staged  map[string]*roomIndex
 	sweep   time.Time
 }
 
@@ -236,7 +237,7 @@ func (a *App) liveInternal(w http.ResponseWriter, r *http.Request) error {
 		b.timing.mark("validate")
 	}
 	var result M
-	var next roomIndex
+	var publish func(bool)
 	ctx := r.Context()
 	err = a.write(ctx, func(tx pgx.Tx) error {
 		b.timing.mark("queue")
@@ -271,7 +272,9 @@ func (a *App) liveInternal(w http.ResponseWriter, r *http.Request) error {
 					return nil
 				}
 				err = room.commit(ctx, tx, b, g.guest)
-				next = roomIndex{room: g.room, seq: room.seq, blocks: room.indexed, plainSize: b.plainSize}
+				if err == nil {
+					publish = a.live.stageIndex(roomIndex{room: g.room, seq: room.seq, blocks: room.indexed, plainSize: b.plainSize})
+				}
 			} else {
 				err = room.checkpointIndexed(ctx, tx)
 			}
@@ -285,6 +288,9 @@ func (a *App) liveInternal(w http.ResponseWriter, r *http.Request) error {
 		result["version"] = room.version
 		return nil
 	})
+	if publish != nil {
+		publish(err == nil)
+	}
 	if err != nil {
 		return err
 	}
@@ -292,9 +298,6 @@ func (a *App) liveInternal(w http.ResponseWriter, r *http.Request) error {
 		b.timing.mark("commit")
 		b.timing.ms["total"] = float64(b.timing.last.Sub(b.timing.start)) / float64(time.Millisecond)
 		result["timing"] = b.timing.ms
-	}
-	if next.blocks != nil {
-		a.live.rememberIndex(next)
 	}
 	if join {
 		result["permit"], err = a.live.issue(g, true)
@@ -311,6 +314,7 @@ func (a *App) invalidateRooms(rooms []string) {
 	if a.live == nil || len(rooms) == 0 {
 		return
 	}
+	a.live.discardIndexes(rooms)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	client := http.Client{Transport: liveTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

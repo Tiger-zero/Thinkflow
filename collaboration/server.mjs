@@ -31,7 +31,7 @@ function report(profile, result) {
   console.log('TF_PROFILE ' + JSON.stringify({
     id: ++profileID, seq: result.seq, mode: profile.mode, queue: ms(profile.queue),
     prepare: ms(profile.prepare), pack: ms(profile.pack), request: ms(profile.request),
-    total: ms(performance.now() - profile.start), bytes: profile.bytes, go,
+    total: ms(performance.now() - profile.start), bytes: profile.bytes, stateBytes: profile.stateBytes, go,
   }))
 }
 
@@ -253,6 +253,7 @@ export const server = new Server({
         const seq = room.seq
         if (profile) {
           profile.prepare = performance.now() - profile.start - profile.queue
+          profile.stateBytes = state.byteLength
           profile.mode = paragraph ? 'paragraph' : context.binaryCommit ? 'binary' : 'json'
         }
         let result = await call('commit', context, { seq, state, paragraph, doc }, profile)

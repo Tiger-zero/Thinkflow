@@ -212,3 +212,76 @@ test('highlights preserve their palette color and other marks across room edits'
     assert.ok(saved.some(m=>m.type==='bold'))
   }
 })
+
+test('draft cache counts encoded bytes and structures across clients independently', () => {
+  const cache = new Candidates()
+  // Keep the encoded string length in the same varuint range when padding.
+  const sized = n => initialState({doc:{type:'doc',content:[block('paragraph',{},[text('x'.repeat(n))])]}})
+  const cap = 1024 * 1024, overhead = sized(cap).byteLength - cap
+  const exact = paragraphs(6000) // element, ID, XmlText and content per paragraph
+  function check(state, extra, keep) {
+    const room = {seq:1, state}
+    const draft = cache.take(room)
+    const root = draft.getXmlFragment('default')
+    Y.applyUpdate(draft, state)
+    if (extra) {
+      const run = root.get(0).get(0)
+      run.insert(run.length, '甲')
+      room.state = Y.encodeStateAsUpdate(draft)
+    }
+    const items = Array.from(draft.store.clients.values()).reduce((n, a) => n + a.length, 0)
+    if (state === exact) {
+      assert.equal(items, extra ? 24001 : 24000)
+      assert.ok(room.state.byteLength < 1024 * 1024)
+    } else {
+      assert.equal(room.state.byteLength, 1024 * 1024 + (keep ? 0 : 1))
+      assert.ok(items < 24000)
+    }
+    cache.keep(room, draft)
+    assert.equal(draft.isDestroyed, !keep)
+    const next = cache.take(room)
+    assert.equal(next === draft, keep)
+    next.destroy()
+  }
+  check(sized(cap - overhead), false, true)
+  check(sized(cap - overhead + 1), false, false)
+  check(exact, false, true)
+  check(exact, true, false)
+})
+
+test('fifth full draft replaces only the oldest, discard releases all survivors', t => {
+  const cache = new Candidates()
+  const state = paragraphs(6000)
+  const rooms = [], destroyed = []
+  function sample() {
+    global.gc?.()
+    return process.memoryUsage().heapUsed
+  }
+  // Keep draft references off the stack when measuring retained heap.
+  function insert(n) {
+    const room = {seq:1, state:state.slice()}
+    const draft = cache.take(room)
+    draft.getXmlFragment('default')
+    Y.applyUpdate(draft, room.state)
+    draft.on('destroy', () => destroyed.push(n))
+    rooms.push(room)
+    cache.keep(room, draft)
+  }
+  const start = sample()
+  for (let n = 0; n < 5; n++) {
+    insert(n)
+    if (n >= 3 && global.gc) t.diagnostic('rooms inserted=' + (n + 1) + ', post-GC heap delta=' + (sample() - start) + ' B')
+  }
+  assert.deepEqual(destroyed, [0])
+  const cold = cache.take(rooms.shift())
+  assert.equal(cold.getXmlFragment('default').length, 0)
+  cold.destroy()
+  rooms.forEach(room => {
+    const draft = cache.take(room)
+    assert.equal(draft.getXmlFragment('default').length, 6000)
+    cache.keep(room, draft)
+    cache.discard(room)
+  })
+  assert.deepEqual(destroyed, [0,1,2,3,4])
+  if (global.gc) t.diagnostic('rooms retired, post-GC heap delta=' + (sample() - start) + ' B')
+})
