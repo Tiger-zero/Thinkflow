@@ -15,11 +15,12 @@ const currentPage = ` FROM pages p JOIN page_versions v ON (v.page_id,v.version)
     LEFT JOIN live_documents d ON d.page_id=p.id `
 
 type liveRoom struct {
-	page, owner string
-	version     int
-	seq         int64
-	prior       *roomIndex
-	indexed     []indexedBlock
+	page, owner           string
+	version               int
+	seq                   int64
+	stateBytes, tailBytes int
+	prior                 *roomIndex
+	indexed               []indexedBlock
 }
 
 // All writers (including legacy saves, restore, delete and link rotation)
@@ -36,12 +37,20 @@ func authorizeRoom(ctx context.Context, tx pgx.Tx, g liveGrant) (liveRoom, error
             AND expires_at>clock_timestamp() FOR SHARE`, g.digest, room.owner).Scan(&ok)
 	}
 	if err == nil {
-		err = tx.QueryRow(ctx, "SELECT seq FROM live_documents WHERE page_id=$1 AND "+roomName+"=$2", g.page, g.room).Scan(&room.seq)
+		// Lengths describe the logical state even across a same-seq checkpoint.
+		err = tx.QueryRow(ctx, `SELECT seq,
+            COALESCE(octet_length(state_prefix)+tail_bytes,octet_length(state),0),
+            COALESCE(tail_bytes,0) FROM live_storage WHERE page_id=$1 AND `+roomName+"=$2",
+			g.page, g.room).Scan(&room.seq, &room.stateBytes, &room.tailBytes)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return room, fail(403, "协作权限已失效，请刷新页面")
 	}
 	return room, err
+}
+
+func (room liveRoom) matchesPrefix(p *livePrefix) bool {
+	return p == nil || (p.BaseBytes == room.stateBytes && (room.tailBytes == 0 || room.tailBytes == p.TailBytes))
 }
 
 func (room liveRoom) snapshot(ctx context.Context, tx pgx.Tx, result M, stateOnly bool) error {
@@ -50,8 +59,10 @@ func (room liveRoom) snapshot(ctx context.Context, tx pgx.Tx, result M, stateOnl
 	var dirty bool
 	// A returning Yjs client needs only the state. Do not detoast or send
 	// the equivalent JSON unless seeding a room or serving an older client.
-	err := tx.QueryRow(ctx, `SELECT CASE WHEN NOT $2 OR d.state IS NULL THEN COALESCE(d.pending,v.doc) END,
-        d.state,d.pending IS NOT NULL`+currentPage+"WHERE p.id=$1", room.page, stateOnly).Scan(&doc, &state, &dirty)
+	err := tx.QueryRow(ctx, `SELECT CASE WHEN NOT $2 OR d.state IS NULL THEN COALESCE(live_pending(d.pending,d.edits),v.doc) END,
+        live_state(d.state,d.state_prefix,d.tail_bytes),d.pending IS NOT NULL
+        FROM live_storage d JOIN page_versions v ON v.page_id=d.page_id AND v.version=$3
+        WHERE d.page_id=$1`, room.page, stateOnly, room.version).Scan(&doc, &state, &dirty)
 	if err != nil {
 		return err
 	}
@@ -61,6 +72,24 @@ func (room liveRoom) snapshot(ctx context.Context, tx pgx.Tx, result M, stateOnl
 	result["dirty"] = dirty
 	result["state"] = base64.StdEncoding.EncodeToString(state)
 	return nil
+}
+
+// applyParagraph has already checked the snapshot, ordinal and ID under
+// the page lock. A plain text replacement cannot change tasks or links.
+// Fall back to normal reconciliation if the derived row needs repair.
+func (room liveRoom) indexCommit(ctx context.Context, tx pgx.Tx, doc document, p *liveParagraph) error {
+	// Replacing text with itself can still change Yjs state. In that
+	// case go straight to the normal no-op-aware reconciliation.
+	if p != nil && room.prior.blocks[*p.Index].Body != p.Text {
+		tag, err := tx.Exec(ctx, `UPDATE blocks SET body=$3
+			WHERE page_id=$1 AND id=$2 AND ordinal=$4 AND type='paragraph'
+			AND linked_pages='{}' AND NOT task_done AND task_state='' AND task_date='' AND image_asset IS NULL
+			AND body IS DISTINCT FROM $3`, room.page, p.ID, p.Text, *p.Index+1)
+		if err != nil || tag.RowsAffected() == 1 {
+			return err
+		}
+	}
+	return indexDocument(ctx, tx, room.page, room.owner, doc)
 }
 
 func (room *liveRoom) commit(ctx context.Context, tx pgx.Tx, b liveRequest, guest bool) error {
@@ -82,21 +111,23 @@ func (room *liveRoom) commit(ctx context.Context, tx pgx.Tx, b liveRequest, gues
 		room.indexed = doc.blocks
 	}
 	b.timing.mark("validate")
-	if err := indexDocument(ctx, tx, room.page, room.owner, doc); err != nil {
+	if err := room.indexCommit(ctx, tx, doc, b.paragraph); err != nil {
 		return err
 	}
 	b.timing.mark("index")
 	var err error
-	if p := b.paragraph; p != nil {
+	if b.prefix != nil {
+		err = room.commitPrefix(ctx, tx, b, guest)
+	} else if p := b.paragraph; p != nil {
 		// Prefer pending: a page version can lag many edits. A checkpoint
 		// clears pending and promotes that exact tree without changing seq.
-		err = tx.QueryRow(ctx, `UPDATE live_documents d SET seq=seq+1,state=$2,
-			pending=jsonb_set(COALESCE(d.pending,(SELECT doc FROM page_versions WHERE page_id=d.page_id AND version=$6)),
+		err = tx.QueryRow(ctx, `UPDATE live_storage d SET seq=seq+1,state=$2,state_prefix=NULL,tail_bytes=NULL,edits='{}',
+			pending=jsonb_set(COALESCE(live_pending(d.pending,d.edits),(SELECT doc FROM page_versions WHERE page_id=d.page_id AND version=$6)),
 			ARRAY['content',$7::int::text,'content','0','text'],to_jsonb($3::text),false),
 			guest=guest OR $4,asset_ids='{}'
 			WHERE page_id=$1 AND seq=$5 RETURNING seq`, room.page, b.State, p.Text, guest, room.seq, room.version, *p.Index).Scan(&room.seq)
 	} else {
-		err = tx.QueryRow(ctx, `UPDATE live_documents SET seq=seq+1,state=$2,pending=$3,
+		err = tx.QueryRow(ctx, `UPDATE live_storage SET seq=seq+1,state=$2,pending=$3,state_prefix=NULL,tail_bytes=NULL,edits='{}',
         guest=guest OR $4,asset_ids=COALESCE($5::text[]::uuid[],'{}')
         WHERE page_id=$1 AND seq=$6 RETURNING seq`, room.page, b.State, doc.raw, guest, doc.assets, room.seq).Scan(&room.seq)
 	}
@@ -111,6 +142,35 @@ func (room *liveRoom) commit(ctx context.Context, tx pgx.Tx, b liveRequest, gues
 	return err
 }
 
+// The base state never changes during a run of prefix commits. Each prefix
+// replaces the previous one, and each paragraph replaces its own entry.
+// Fold on the ninth distinct paragraph or above 64 KiB, never on every key.
+// PostgreSQL can keep both unchanged large TOAST values in place.
+func (room *liveRoom) commitPrefix(ctx context.Context, tx pgx.Tx, b liveRequest, guest bool) error {
+	p := b.paragraph
+	return tx.QueryRow(ctx, `WITH patch AS MATERIALIZED (
+        SELECT edits || jsonb_build_object($6::int::text,jsonb_build_array($7::text,$8::text)) AS delta
+        FROM live_storage WHERE page_id=$1 AND seq=$2
+    ), bounded AS MATERIALIZED (
+        SELECT delta,pg_column_size(delta)>65536 OR
+            EXISTS(SELECT FROM jsonb_object_keys(delta) OFFSET 8) AS fold
+        FROM patch
+    )
+    UPDATE live_storage d SET seq=seq+1,state_prefix=$3,tail_bytes=$4,
+        guest=guest OR $5,asset_ids='{}',
+        pending=CASE WHEN fold THEN live_pending(COALESCE(d.pending,
+              (SELECT doc FROM page_versions WHERE page_id=d.page_id AND version=$9)),delta)
+                     ELSE COALESCE(d.pending,(SELECT doc FROM page_versions WHERE page_id=d.page_id AND version=$9)) END,
+        edits=CASE WHEN fold THEN '{}'::jsonb ELSE delta END
+    FROM bounded WHERE d.page_id=$1 AND d.seq=$2 RETURNING seq`, room.page, room.seq, b.State, b.prefix.TailBytes,
+		guest, *p.Index, p.ID, p.Text, room.version).Scan(&room.seq)
+}
+
+// Both checkpoint paths must fold the same bytes, even on recovery with
+// empty caches. OLD values remain available inside the updating statement.
+const foldLive = `UPDATE live_storage SET pending=NULL,guest=false,asset_ids='{}',edits='{}',
+    state=live_state(state,state_prefix,tail_bytes),state_prefix=NULL,tail_bytes=NULL `
+
 // Only liveInternal calls this after locking the page and checking the
 // room generation and sequence. commit indexed the exact pending tree and
 // its assets atomically. Promote it in PostgreSQL without a JSON round trip.
@@ -118,9 +178,9 @@ func (room *liveRoom) commit(ctx context.Context, tx pgx.Tx, b liveRequest, gues
 func (room *liveRoom) checkpointIndexed(ctx context.Context, tx pgx.Tx) error {
 	var assets []string
 	err := tx.QueryRow(ctx, `WITH batch AS (
-        UPDATE live_documents SET pending=NULL,guest=false,asset_ids='{}'
+        `+foldLive+`
         WHERE page_id=$1 AND seq=$2 AND pending IS NOT NULL
-        RETURNING OLD.pending,OLD.guest,OLD.asset_ids
+        RETURNING live_pending(OLD.pending,OLD.edits) AS pending,OLD.guest,OLD.asset_ids
     ), saved AS (
         INSERT INTO page_versions(page_id,version,doc,guest)
         SELECT $1,$3,pending,guest FROM batch RETURNING version
@@ -143,8 +203,8 @@ func (room *liveRoom) checkpointIndexed(ctx context.Context, tx pgx.Tx) error {
 func (room *liveRoom) checkpoint(ctx context.Context, tx pgx.Tx) error {
 	var raw json.RawMessage
 	var guest bool
-	err := tx.QueryRow(ctx, `UPDATE live_documents SET pending=NULL,guest=false,asset_ids='{}'
-        WHERE page_id=$1 AND pending IS NOT NULL RETURNING OLD.pending,OLD.guest`, room.page).Scan(&raw, &guest)
+	err := tx.QueryRow(ctx, foldLive+`
+        WHERE page_id=$1 AND pending IS NOT NULL RETURNING live_pending(OLD.pending,OLD.edits),OLD.guest`, room.page).Scan(&raw, &guest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -168,7 +228,7 @@ func (room *liveRoom) checkpoint(ctx context.Context, tx pgx.Tx) error {
 // text or replay a stale update against the new document.
 func retireRooms(ctx context.Context, tx pgx.Tx, ids []string) ([]string, error) {
 	rows, err := tx.Query(ctx, `SELECT page_id,p.owner_id,p.head_version,`+roomName+`
-        FROM live_documents d JOIN pages p ON p.id=d.page_id WHERE d.page_id=ANY($1::text[]::uuid[])`, ids)
+        FROM live_storage d JOIN pages p ON p.id=d.page_id WHERE d.page_id=ANY($1::text[]::uuid[])`, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +250,7 @@ func retireRooms(ctx context.Context, tx pgx.Tx, ids []string) ([]string, error)
 		names = append(names, r.Room)
 	}
 	if len(names) > 0 {
-		_, err = tx.Exec(ctx, "DELETE FROM live_documents WHERE page_id=ANY($1::text[]::uuid[])", ids)
+		_, err = tx.Exec(ctx, "DELETE FROM live_storage WHERE page_id=ANY($1::text[]::uuid[])", ids)
 	}
 	return names, err
 }
@@ -200,7 +260,7 @@ func retireRooms(ctx context.Context, tx pgx.Tx, ids []string) ([]string, error)
 // discard old room generations before legacy editing becomes available.
 func (a *App) recoverLive(ctx context.Context, tx pgx.Tx) error {
 	rows, err := tx.Query(ctx, `SELECT d.page_id,p.owner_id,p.head_version,($1 AND `+editableShare+`) AS keep
-        FROM live_documents d JOIN pages p ON p.id=d.page_id WHERE d.pending IS NOT NULL
+        FROM live_storage d JOIN pages p ON p.id=d.page_id WHERE d.pending IS NOT NULL
         OR NOT ($1 AND `+editableShare+`) ORDER BY p.id FOR UPDATE OF p`, a.live != nil)
 	if err != nil {
 		return err
@@ -220,7 +280,7 @@ func (a *App) recoverLive(ctx context.Context, tx pgx.Tx) error {
 			return err
 		}
 		if !r.Keep {
-			if _, err = tx.Exec(ctx, "DELETE FROM live_documents WHERE page_id=$1", r.Page); err != nil {
+			if _, err = tx.Exec(ctx, "DELETE FROM live_storage WHERE page_id=$1", r.Page); err != nil {
 				return err
 			}
 		}

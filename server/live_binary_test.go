@@ -39,7 +39,7 @@ func TestLiveBinaryCommitAndCheckpoint(t *testing.T) {
 	ticket := parsePageResult[M](t, owner.call(t, "POST", path+"/live", nil, 200))
 	ticket["action"] = "join"
 	join := node.call(t, "POST", "live/internal", ticket, 200)
-	if info := parsePageResult[M](t, join); info["binaryCommit"] != true || info["timing"] != nil {
+	if info := parsePageResult[M](t, join); info["binaryCommit"] != true || info["statePrefix"] != true || info["timing"] != nil {
 		t.Fatal("missing binary capability or unexpected diagnostics")
 	}
 	writer := parsePageResult[liveJoin](t, join)
@@ -135,11 +135,30 @@ func TestLiveBinaryCommitAndCheckpoint(t *testing.T) {
 	send(patch(reader, 1, 0, "空\x00字符"), false, false, 400)
 	verify(1, false, "甲", "乙")
 
+	// An eligible text edit must not run the general block reconciliation
+	// or sweep reminders. Statement triggers also catch zero-row operations.
+	sql := func(query string, args ...any) {
+		t.Helper()
+		if _, err := a.db.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sql(`CREATE FUNCTION reject_sweep() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'unexpected full index operation'; END $$;
+		CREATE TRIGGER extra_block_work BEFORE INSERT OR UPDATE OF ordinal ON blocks
+		FOR EACH STATEMENT EXECUTE FUNCTION reject_sweep();
+		CREATE TRIGGER extra_reminder_work BEFORE DELETE ON task_reminders
+		FOR EACH STATEMENT EXECUTE FUNCTION reject_sweep()`)
 	previous := a.live.previousIndex(writer.Room, 1)
 	state[2]++
 	if result := send(patch(reader, 1, 1, "乙🌱"), false, false, 200); result["seq"] != float64(2) {
 		t.Fatal(result)
 	}
+	sql(`DROP FUNCTION reject_sweep() CASCADE`)
+	verify(2, true, "甲", "乙🌱")
+
+	// If the derived row disappeared, reconcile the checked change as before.
+	sql("DELETE FROM blocks WHERE page_id=$1 AND id=$2", id, ids[0])
 	state[2]++
 	if result := send(patch(writer, 2, 0, "甲<>&"), true, false, 200); result["seq"] != float64(3) {
 		t.Fatal(result)
@@ -160,20 +179,27 @@ func TestLiveBinaryCommitAndCheckpoint(t *testing.T) {
 		t.Fatal("changed history", archived, err)
 	}
 
+	// An unchanged projection can carry a new Yjs state or new authorship.
+	state[2]++
+	if result := send(patch(reader, 4, 1, "新乙"), false, false, 200); result["seq"] != float64(5) {
+		t.Fatal(result)
+	}
+	verify(5, true, "甲<>&", "新乙")
+
 	// A rich owner snapshot cannot qualify for any following guest patch.
 	rich := plainBody(ids, "甲<>&", "新乙")
 	rich.Content[0].Attrs["private"] = "保留"
-	unsafe := full(4, rich)
+	unsafe := full(5, rich)
 	unsafe["ticket"] = reader.Permit
 	send(unsafe, false, false, 400)
-	verify(4, false, "甲<>&", "新乙")
-	send(full(4, rich), false, false, 200)
-	if send(patch(reader, 5, 1, "拒绝增量"), false, false, 200)["needDoc"] != true {
+	verify(5, true, "甲<>&", "新乙")
+	send(full(5, rich), false, false, 200)
+	if send(patch(reader, 6, 1, "拒绝增量"), false, false, 200)["needDoc"] != true {
 		t.Fatal("rich snapshot reused")
 	}
-	verify(5, false, "甲<>&", "新乙")
+	verify(6, true, "甲<>&", "新乙")
 	grantLink(t, owner, id, "read")
-	send(patch(reader, 5, 0, "已撤销"), false, false, 403)
+	send(patch(reader, 6, 0, "已撤销"), false, false, 403)
 }
 
 func TestLiveBinaryFrameValidation(t *testing.T) {
@@ -220,13 +246,20 @@ func TestLiveParagraphBounds(t *testing.T) {
 // Two deliveries can race on the same cached snapshot. Exactly one may
 // advance the sequence, and its text, Yjs state and index must stay paired.
 func TestLiveBinaryConcurrentParagraphs(t *testing.T) {
+	t.Run("full", func(t *testing.T) { concurrentParagraphs(t, nil) })
+	t.Run("prefix", func(t *testing.T) { concurrentParagraphs(t, bytes.Repeat([]byte{0xa1}, 65536)) })
+}
+
+func concurrentParagraphs(t *testing.T, tail []byte) {
 	a, owner, node, _ := liveApp(t)
 	id := owner.create(t, "并发编辑", nil)
 	grantLink(t, owner, id, "write")
 	editor := node.connect(t, owner.call(t, "POST", "pages/"+id+"/live", nil, 200))
 	block := uuid.NewString()
 	// Seed through the legacy transport, then switch to binary commit.
-	node.call(t, "POST", "live/internal", editor.action("commit", 0, plainBody([]string{block}, "原文")), 200)
+	seed := editor.action("commit", 0, plainBody([]string{block}, "原文"))
+	seed["state"] = append([]byte{1, 2, 3}, tail...)
+	node.call(t, "POST", "live/internal", seed, 200)
 	start := make(chan struct{})
 	type result struct {
 		status int
@@ -234,10 +267,14 @@ func TestLiveBinaryConcurrentParagraphs(t *testing.T) {
 	}
 	done := make(chan result, 2)
 	for _, text := range []string{"甲", "乙"} {
-		frame := binaryFrame(t, M{
+		header := M{
 			"action": "commit", "room": editor.Room, "ticket": editor.Permit, "seq": 1,
 			"paragraph": M{"index": 0, "id": block, "text": text},
-		}, []byte(text))
+		}
+		if tail != nil {
+			header["statePrefix"] = M{"baseBytes": 3 + len(tail), "tailBytes": len(tail), "stateBytes": len(text) + len(tail)}
+		}
+		frame := binaryFrame(t, header, []byte(text))
 		go func() {
 			req := httptest.NewRequest("POST", "/api/live/internal", bytes.NewReader(frame))
 			req.Header.Set("Content-Type", liveBinary)
@@ -263,7 +300,7 @@ func TestLiveBinaryConcurrentParagraphs(t *testing.T) {
         FROM live_documents d JOIN blocks b ON b.page_id=d.page_id WHERE d.page_id=$1 AND b.id=$2`, id, block).
 		Scan(&seq, &state, &pending, &indexed)
 	current := a.live.previousIndex(editor.Room, 2)
-	if err != nil || seq != 2 || string(state) != winner.text || pending != winner.text || indexed != winner.text ||
+	if err != nil || seq != 2 || !bytes.Equal(state, append([]byte(winner.text), tail...)) || pending != winner.text || indexed != winner.text ||
 		current == nil || len(current.blocks) != 1 || current.blocks[0].Body != winner.text {
 		t.Fatal("committed snapshot and cache disagree", seq, pending, indexed, err)
 	}

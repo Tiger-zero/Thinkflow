@@ -86,6 +86,8 @@ try{
   await button('在当前块后插入副本').click()
   await editor.getByText('旧命令').waitFor()
   await editor.getByText('新命令').waitFor()
+  // Tiptap restores focus on the next frame, after the inserted block is visible.
+  await page.locator('.ws-document .editor-prose:focus').waitFor()
   await page.keyboard.press('Control+z')
   await editor.getByText('旧命令').waitFor({state:'hidden'})
   await editor.getByText('新命令').waitFor()

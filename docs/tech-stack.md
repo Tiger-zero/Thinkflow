@@ -73,7 +73,7 @@ app 容器 · Go 服务
 
 **读写分享页面**
 
-[浏览器](../web/live.tsx)按连接申请一次性票据，将输入合并成短批次发送。[协作服务](../collaboration/server.mjs)在独立文档上应用更新，交给 [Go](../server/live_state.go) 重新核对授权、块 ID、附件范围和递增序号。PostgreSQL 的 `live_documents` 保存 Yjs 状态和待归档正文。提交成功后才同步给其他参与者，空闲时将正文归入版本历史。光标和选区只存在于当前会话。详见[实时协作](realtime.md)。
+[浏览器](../web/live.tsx)按连接申请一次性票据，将输入合并成短批次发送。[协作服务](../collaboration/server.mjs)在独立文档上应用更新，交给 [Go](../server/live_state.go) 重新核对授权、块 ID、附件范围和递增序号。PostgreSQL 的 `live_storage` 保存基础快照和已确认的增量，`live_documents` 视图提供最新完整 Yjs 状态和待归档正文。提交成功后才同步给其他参与者，空闲时将正文归入版本历史。光标和选区只存在于当前会话。详见[实时协作](realtime.md)。
 
 ### 实时页面目录的存储示例
 

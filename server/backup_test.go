@@ -39,7 +39,7 @@ func TestBackupIntegrityAndExpiry(t *testing.T) {
 	dump := filepath.Join(dir, "database.dump")
 	check(os.WriteFile(dump, data, 0600))
 	m := backupManifest{Format: backupFormat, PostgresVersion: postgresVersion, ID: id, CreatedAt: time.Now().UTC(), InstanceID: instance, Automatic: true, DatabaseHash: sha, Assets: []backupAsset{blob}}
-	hash, err := writeManifest(dir, m)
+	hash, err := writeManifest(dir, m, nil)
 	check(err)
 	// Even a self-consistent checksum cannot make an incompatible dump safe.
 	manifestFile, sumFile := filepath.Join(dir, "manifest.json"), filepath.Join(dir, "manifest.sha256")
@@ -361,7 +361,7 @@ func TestBackupInterruptedRestoreBlocksStartup(t *testing.T) {
        BEGIN RAISE EXCEPTION '模拟会话清理失败'; END $$;
        CREATE TRIGGER reject_cleanup BEFORE TRUNCATE ON auth_sessions
        FOR EACH STATEMENT EXECUTE FUNCTION reject_cleanup()`)
-	id, err := a.performBackup(ctx, false, "")
+	id, err := a.performBackup(ctx, false, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +425,7 @@ func TestBackupPostPublicationWrites(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = a.performBackup(ctx, false, ""); !errors.Is(err, errBackupBusy) {
+	if _, err = a.performBackup(ctx, false, "", nil); !errors.Is(err, errBackupBusy) {
 		t.Fatal("concurrent backup", err)
 	}
 	if err = a.backupCommand(ctx, []string{"restore", "missing"}); !errors.Is(err, errBackupBusy) {
@@ -462,8 +462,11 @@ func TestBackupPostPublicationWrites(t *testing.T) {
 	}
 	var original, compressed bool
 	err = target.db.QueryRow(ctx, `SELECT (SELECT username FROM users)='owner',
-	    (SELECT attcompression='l' FROM pg_attribute WHERE attrelid='page_versions'::regclass AND attname='doc')
-	    = (SELECT 'lz4'=ANY(enumvals) FROM pg_settings WHERE name='default_toast_compression')`).Scan(&original, &compressed)
+	    (SELECT count(*)=3 AND bool_and((attcompression='l')=('lz4'=ANY(enumvals)))
+	     FROM pg_attribute CROSS JOIN pg_settings
+	     WHERE name='default_toast_compression' AND (
+	        (attrelid='page_versions'::regclass AND attname='doc') OR
+	        (attrelid='live_storage'::regclass AND attname IN ('state','pending'))))`).Scan(&original, &compressed)
 	if err != nil || !original || !compressed {
 		t.Fatal("restore changed snapshot or compression policy", err)
 	}

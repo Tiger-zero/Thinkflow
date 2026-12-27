@@ -37,20 +37,22 @@ function open(t, bytes, fast = true) {
   const {doc, mapping} = initProseMirrorDoc(root, schema)
   const sync = ySyncPlugin(root, {mapping})
   const history = yUndoPlugin()
+  const paragraph = fast ? liveParagraphPlugin() : undefined
   const view = {
-    state:EditorState.create({doc, plugins:[sync, history]}),
+    state:EditorState.create({doc, plugins:paragraph ? [sync, history, paragraph] : [sync, history]}),
     hasFocus:()=>false,
     dispatch(tr) {
       const previous = view.state
       view.state = previous.apply(tr)
       syncView.update(view, previous)
+      pluginView?.update?.(view, previous)
     },
   }
   const syncView = sync.spec.view(view)
   const undoView = history.spec.view(view)
   const binding = ySyncPluginKey.getState(view.state).binding
   const original = binding._prosemirrorChanged
-  const pluginView = fast ? liveParagraphPlugin().spec.view(view) : undefined
+  const pluginView = paragraph?.spec.view(view)
   t.after(()=>{
     pluginView?.destroy()
     undoView.destroy()
@@ -204,6 +206,67 @@ test('caret and metadata changes skip only an identical reconciled document', t=
   view.dispatch(view.state.tr.setMeta('focus', true))
   assert.equal(binding.mapping.get(root), view.state.doc)
   assert.equal(changes.length, 1)
+})
+
+test('a projected remote paragraph needs no second root reconciliation on focus or typing', t=>{
+  const bytes = seed()
+  const peer = open(t, bytes, false)
+  peer.view.dispatch(peer.view.state.tr.insertText('远端', 2))
+  const remote = encodeStateAsUpdate(peer.y)
+  for (const focus of [false, true]) {
+    const direct = open(t, bytes), full = open(t, bytes, false)
+    full.y.clientID = direct.y.clientID
+    const results = [direct, full].map(({view, y, binding, scans})=>{
+      view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 6)))
+      applyUpdate(y, remote, 'remote')
+      assert.equal(view.state.selection.from, 8)
+      const start = scans()
+      const updates = [], selections = []
+      y.on('update', data=>{
+        updates.push(data)
+        selections.push(binding.beforeTransactionSelection)
+      })
+      if (focus) view.dispatch(view.state.tr.setMeta('focus', true))
+      view.dispatch(view.state.tr.insertText('中文').setMeta('composition', 1))
+      const extra = scans() - start
+      assert.equal(view.state.doc.textContent, '前远端正文中文后')
+      assert.equal(updates.length, 1)
+      assert(undo(view.state))
+      assert.equal(view.state.doc.textContent, '前远端正文后')
+      assert.equal(view.state.selection.from, 8)
+      assert(redo(view.state))
+      assert.equal(view.state.selection.from, 10)
+      return {extra, content:{updates, selections, doc:view.state.doc.toJSON()}}
+    })
+    assert.deepEqual(results[0].content, results[1].content)
+    assert.equal(results[0].extra, 0)
+    assert.equal(results[1].extra, focus ? 2 : 1)
+  }
+})
+
+test('an unmapped or stale sibling, active composition or formatting keeps full reconciliation', t=>{
+  const bytes = seed()
+  const peer = open(t, bytes, false)
+  peer.view.dispatch(peer.view.state.tr.insertText('远端', 2))
+  const remote = encodeStateAsUpdate(peer.y)
+  peer.view.dispatch(peer.view.state.tr.addMark(1, 2, schema.marks.bold.create()))
+  const rich = encodeStateAsUpdate(peer.y)
+  for (const mode of ['missing', 'stale', 'composing on arrival', 'composing on edit', 'format']) {
+    const {view, y, root, binding, scans} = open(t, bytes)
+    view.composing = mode === 'composing on arrival'
+    applyUpdate(y, remote, 'remote')
+    view.composing = mode === 'composing on edit'
+    if (mode === 'format') applyUpdate(y, rich, 'remote')
+    const sibling = root.get(2)
+    if (mode === 'missing') binding.mapping.delete(sibling)
+    if (mode === 'stale') binding.mapping.set(sibling, schema.nodeFromJSON(view.state.doc.child(2).toJSON()))
+    const start = scans()
+    view.dispatch(view.state.tr.insertText('续', 8))
+    assert.equal(scans() - start, 1, mode)
+    assert.equal(binding.mapping.get(sibling), view.state.doc.child(2), mode)
+    assert.equal(view.state.doc.textContent, '前远端正文续后', mode)
+    assert(initProseMirrorDoc(root, schema).doc.eq(view.state.doc), mode)
+  }
 })
 
 test('plain appends on first edit match Yjs update bytes, selection, undo and redo', t=>{

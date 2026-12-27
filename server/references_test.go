@@ -93,7 +93,7 @@ func TestReferenceIndex(t *testing.T) {
 		if err := tx.QueryRow(ctx, "SELECT owner_id FROM pages WHERE id=$1", room.page).Scan(&room.owner); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "INSERT INTO live_documents(page_id) VALUES($1)", room.page); err != nil {
+		if _, err := tx.Exec(ctx, "INSERT INTO live_storage(page_id) VALUES($1)", room.page); err != nil {
 			return err
 		}
 		doc := json.RawMessage(`{"type":"doc","content":[{"type":"paragraph","attrs":{"id":"` + id + `"}}]}`)

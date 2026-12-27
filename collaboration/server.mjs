@@ -31,7 +31,7 @@ function report(profile, result) {
   console.log('TF_PROFILE ' + JSON.stringify({
     id: ++profileID, seq: result.seq, mode: profile.mode, queue: ms(profile.queue),
     prepare: ms(profile.prepare), pack: ms(profile.pack), request: ms(profile.request),
-    total: ms(performance.now() - profile.start), bytes: profile.bytes, go,
+    total: ms(performance.now() - profile.start), bytes: profile.bytes, stateBytes: profile.stateBytes, go,
   }))
 }
 
@@ -186,8 +186,9 @@ export const server = new Server({
   async onAuthenticate({ token, documentName: room }) {
     if (!/^[\da-f-]{36}:[\da-f-]{36}$/.test(room) || !/^[\w-]{43}$/.test(token)) throw new Error('Invalid ticket')
     const join = await call('join', { room, ticket: token }, { stateOnly: true })
+    const binaryCommit = join.binaryCommit === true
     return { room, ticket: join.permit, guest: join.guest, gzip: join.gzip,
-      binaryCommit: join.binaryCommit === true, join }
+      binaryCommit, statePrefix: binaryCommit && join.statePrefix === true, join }
   },
   async onLoadDocument({ document, context }) {
     const { seq, version } = context.join
@@ -238,26 +239,31 @@ export const server = new Server({
     context.release = await acquire(room)
     if (profile) profile.queue = performance.now() - profile.start
     if (room.closed || !document.hasConnection(connection)) throw new Error('Closed room')
+    // A canonical empty V1 update has no structs and no deletes. Leave
+    // the committed draft untouched and let Hocuspocus apply and ack it.
+    if (payload.length === 2 && payload[0] === 0 && payload[1] === 0) return
     let draft = candidates.take(room)
     try {
       let candidate
       try {
-        candidate = prepareUpdate(room.state, payload, draft, context.binaryCommit)
+        candidate = prepareUpdate(room.state, payload, draft, context.binaryCommit, context.statePrefix)
       } catch {
         stop(connection, 'invalid')
         throw new Error('Invalid edit')
       }
       if (!candidate) return
       try {
-        const { state, paragraph, doc } = candidate
+        const { state, paragraph, doc, statePrefix } = candidate
         const seq = room.seq
         if (profile) {
           profile.prepare = performance.now() - profile.start - profile.queue
-          profile.mode = paragraph ? 'paragraph' : context.binaryCommit ? 'binary' : 'json'
+          profile.stateBytes = state.byteLength
+          profile.mode = statePrefix ? 'prefix' : paragraph ? 'paragraph' : context.binaryCommit ? 'binary' : 'json'
         }
-        let result = await call('commit', context, { seq, state, paragraph, doc }, profile)
+        const bytes = statePrefix ? state.subarray(0, -statePrefix.tailBytes) : state
+        let result = await call('commit', context, { seq, state: bytes, statePrefix, paragraph, doc }, profile)
         // Only an explicit cache miss means Go definitely did not commit.
-        // Retain the room lock and send the same sequence and Yjs bytes once.
+        // Retain the lock and retry once with the full candidate at this sequence.
         if (paragraph && result.needDoc === true && result.seq === undefined &&
             !room.closed && document.hasConnection(connection)) {
           const start = profile && performance.now()

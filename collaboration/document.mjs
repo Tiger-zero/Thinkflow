@@ -6,6 +6,7 @@ import { TaskList, TaskItem } from '@tiptap/extension-list'
 import UniqueID from '@tiptap/extension-unique-id'
 import { prosemirrorToYXmlFragment, yDocToProsemirrorJSON } from '@tiptap/y-tiptap'
 import * as Y from 'yjs'
+import { captureSeed, encodeWithSeed } from './seed-frame.mjs'
 
 // Mirror web/editor/schema.ts without the DOM views or editing plugins. Only
 // seed on first open. Re-creating Yjs items from JSON on each join duplicates
@@ -84,8 +85,8 @@ export class Candidates {
   }
 }
 
-// Store only primitive values from a previously checked, entirely plain
-// document. The key is the isolated draft, never the public room or page ID.
+// Keep plain rows as primitive values and the optional seed frame private
+// to the isolated draft, never the public room or page ID.
 // Do not share objects with the JSON returned to the caller.
 const plainSnapshots = new WeakMap()
 
@@ -100,6 +101,15 @@ function trackChange(transaction, draft) {
     plainSnapshots.delete(draft)
     return
   }
+  // Splitting a surrogate pair can replace both halves even if Yjs
+  // merges them back into the original Item without changing its clock.
+  // If a split touches another run, even the old plain rows may be stale.
+  const splits = transaction._mergeStructs
+  if (!Array.isArray(splits) || splits.some(item => item.parent !== type)) {
+    plainSnapshots.delete(draft)
+    return
+  }
+  if (splits.length) snapshot.seed = undefined
   snapshot.changed = type
 }
 
@@ -147,7 +157,7 @@ function checkedDocument(draft, cacheable, allowParagraph) {
 
 // Never apply an untrusted update to the shared room before Go authorizes
 // the resulting content. A rejected edit must not appear in a peer's editor.
-export function prepareUpdate(previous, payload, reusable, allowParagraph = false) {
+export function prepareUpdate(previous, payload, reusable, allowParagraph = false, allowPrefix = false) {
   const draft = reusable ?? new Y.Doc()
   try {
     if (!draft.share.size) {
@@ -163,9 +173,26 @@ export function prepareUpdate(previous, payload, reusable, allowParagraph = fals
       throw new Error('Incomplete or unsupported collaborative document')
     }
     if (!changed) return null
-    const state = Y.encodeStateAsUpdate(draft)
+    const prior = plainSnapshots.get(draft)
+    const seed = allowParagraph && prior?.changed && prior.seed
+    const reused = seed ? encodeWithSeed(draft, seed) : undefined
+    const state = reused ?? Y.encodeStateAsUpdate(draft)
     if (state.length > limit) throw new Error('Document too large')
-    return { state, ...checkedDocument(draft, reusable && state.length <= draftBytes, allowParagraph) }
+    const checked = checkedDocument(draft, reusable && state.length <= draftBytes, allowParagraph)
+    const snapshot = plainSnapshots.get(draft)
+    if (allowParagraph && snapshot) snapshot.seed = reused ? seed : captureSeed(draft, state)
+    if (allowPrefix && reused && checked.paragraph) {
+      // The reusable tail includes the V1 empty delete set. Only omit it
+      // when the previous committed snapshot has the exact same bytes.
+      const tailBytes = seed.frame.length + 1
+      const prefixBytes = state.length - tailBytes
+      if (tailBytes >= 65536 && tailBytes < previous.length && previous.length <= draftBytes &&
+          state.length <= draftBytes && prefixBytes > 0 && prefixBytes <= 16384 &&
+          Buffer.compare(previous.subarray(-tailBytes), state.subarray(-tailBytes)) === 0) {
+        checked.statePrefix = { baseBytes: previous.length, tailBytes, stateBytes: state.length }
+      }
+    }
+    return { state, ...checked }
   } catch (error) {
     plainSnapshots.delete(draft)
     throw error

@@ -57,6 +57,36 @@ try {
   assert(await editor.evaluate(focusInside))
   await page.keyboard.press('Control+k')
   const q = page.getByRole('searchbox',{name:'搜索页名或正文'})
+  // Delay a completed response past the next query, even if cancellation
+  // normally wins the race in Chromium.
+  await page.evaluate(() => {
+    const original = window.fetch
+    window.fetch = async (url, init) => {
+      if (new URL(url, location.href).searchParams.get('q') !== '旅') return original(url, init)
+      window.fetch = original
+      const response = await original(url, init)
+      const data = await response.json()
+      if (!response.ok || !data.length) throw new Error('missing fixture')
+      await new Promise(resolve => { window.releaseOld = resolve })
+      return {ok:true, json:async () => {
+        window.oldConsumed = true
+        return data
+      }}
+    }
+  })
+  await q.fill('旅')
+  await page.waitForFunction(() => !!window.releaseOld)
+  await q.fill(once)
+  const selected = page.locator('#ws-hit-0[aria-selected=true]')
+  await selected.getByText(once,{exact:true}).first().waitFor()
+  await page.evaluate(() => window.releaseOld())
+  await page.waitForFunction(() => window.oldConsumed)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  assert((await selected.textContent()).includes(once))
+  await page.route('**/api/search?*', route => route.fulfill({status:503,json:{message:'检索暂不可用'}}), {times:1})
+  await q.fill('异常' + token)
+  await page.getByRole('alert').filter({hasText:'检索暂不可用'}).waitFor()
+  assert.equal(await page.getByText('未找到相关页面').count(),0)
   // Keep one search pending until the app aborts it. A cancelled fetch must
   // not start an offline scan or replace the next query's results.
   await page.evaluate(term => {
@@ -102,8 +132,25 @@ try {
   await page.locator('#ws-hit-104[aria-selected=true]').getByText(batchTerm + '104').waitFor()
   await q.press('ArrowDown')
   await page.locator('#ws-hit-0[aria-selected=true]').waitFor()
+  for (let i=0; i<6; i++) await q.press('ArrowUp')
+  await page.locator('#ws-hit-99[aria-selected=true]').waitFor()
+  await q.press('ArrowDown')
+  await page.locator('#ws-hit-100[aria-selected=true]').waitFor()
+  assert(await q.evaluate(focusInside))
+  const block = (await api('pages/'+child.id)).doc.content[101].attrs.id
+  assert(block)
+  const beforeOpen = page.url()
+  await q.press('Enter')
+  await page.waitForURL('**/p/'+child.id+'#b-'+block)
+  await editor.getByText(batchTerm+'100',{exact:true}).waitFor()
+  await page.goBack()
+  await page.waitForURL(beforeOpen)
+  await toc.waitFor()
   await page.unroute('**/api/search?*')
-  await page.getByLabel('本页及子页').uncheck()
+  await page.keyboard.press('Control+k')
+  await q.waitFor()
+  assert(await q.evaluate(focusInside))
+  console.log('PASS 单字迟到响应与失败提示，离线检索跨第 100 条按回车定位，返回后可再次检索')
   await q.fill(scopeTerm)
   await page.getByText('已显示 2 条结果').waitFor()
   console.log('PASS 当前页面及子页搜索覆盖标题、正文和离线内容，Ctrl 点击或中键在新标签页定位原文')

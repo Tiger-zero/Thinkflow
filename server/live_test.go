@@ -407,7 +407,7 @@ func TestLiveQueuedCommitRechecksGeneration(t *testing.T) {
 	if _, err = retireRooms(ctx, tx, []string{id}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = tx.Exec(ctx, "INSERT INTO live_documents(page_id) VALUES ($1)", id); err != nil {
+	if _, err = tx.Exec(ctx, "INSERT INTO live_storage(page_id) VALUES ($1)", id); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan int, 1)

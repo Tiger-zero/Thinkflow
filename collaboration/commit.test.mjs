@@ -79,7 +79,7 @@ test('binary commits retry only a confirmed cache miss, without logging credenti
   const records = logs.map(line => {
     assert.ok(line.startsWith('TF_PROFILE '))
     const record = JSON.parse(line.slice('TF_PROFILE '.length))
-    assert.deepEqual(Object.keys(record), ['id','seq','mode','queue','prepare','pack','request','total','bytes','go'])
+    assert.deepEqual(Object.keys(record), ['id','seq','mode','queue','prepare','pack','request','total','bytes','stateBytes','go'])
     assert.deepEqual(record.go, timing)
     for (const key of ['queue','prepare','pack','request','total','bytes']) {
       assert.ok(Number.isFinite(record[key]) && record[key] >= 0)
@@ -89,5 +89,6 @@ test('binary commits retry only a confirmed cache miss, without logging credenti
   assert.deepEqual(records.map(r => r.mode), ['binary','paragraph','fallback'])
   assert.deepEqual(records.map(r => r.id), [1,2,3])
   assert.deepEqual(records.map(r => r.seq), [1,2,3])
+  assert.deepEqual(records.map(r => r.stateBytes), [calls[0],calls[1],calls[3]].map(c => c.state.byteLength))
   assert.deepEqual(records.map(r => r.bytes), [calls[0].bytes,calls[1].bytes,calls[2].bytes+calls[3].bytes])
 })

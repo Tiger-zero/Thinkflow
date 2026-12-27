@@ -114,7 +114,7 @@ func backupDigest(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func writeManifest(dir string, m backupManifest) (string, error) {
+func writeManifest(dir string, m backupManifest, profile *backupProfile) (string, error) {
 	data, err := json.Marshal(m)
 	if err != nil {
 		return "", err
@@ -126,7 +126,7 @@ func writeManifest(dir string, m backupManifest) (string, error) {
 			return "", err
 		}
 	}
-	return hash, syncDir(dir)
+	return hash, profile.syncDir(dir)
 }
 
 func writeBackupFile(path string, src io.Reader) error {
@@ -159,7 +159,7 @@ func (a backupAsset) verify(root string) error {
 
 // Copy to a private staging area. Re-read the copy before publishing it, so
 // missing or modified live blobs never result in a successful backup.
-func (a backupAsset) copyTo(source, target string) error {
+func (a backupAsset) copyTo(source, target string, profile *backupProfile) error {
 	from, to := filepath.Join(source, a.path()), filepath.Join(target, a.path())
 	if err := backupDir(filepath.Dir(from)); err != nil {
 		return err
@@ -179,28 +179,44 @@ func (a backupAsset) copyTo(source, target string) error {
 	if err = writeBackupFile(to, in); err != nil {
 		return err
 	}
-	if err = a.verify(target); err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(to))
+	profile.mark("assetCopy")
+	return a.verify(target)
 }
 
-func copyBackupAssets(ctx context.Context, assets []backupAsset, from, to string) error {
+func copyBackupAssets(ctx context.Context, assets []backupAsset, from, to string, profile *backupProfile, syncDirectory func(string) error) error {
 	if len(assets) == 0 {
 		return nil
 	}
 	if err := backupDir(from); err != nil {
 		return err
 	}
-	for _, a := range assets {
+	for i, a := range assets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := a.copyTo(from, to); err != nil {
+		if err := a.copyTo(from, to, profile); err != nil {
 			return err
 		}
+		profile.mark("assetReadback")
+		if profile != nil {
+			profile.Assets++
+			profile.AssetBytes += a.Size
+		}
+		// Both listBackupAssets and inspect supply validated hashes in
+		// ascending order. Sync each private shard after its last file,
+		// then the parent before either backup or restore can publish.
+		shard := filepath.Dir(a.path())
+		if i+1 < len(assets) && filepath.Dir(assets[i+1].path()) == shard {
+			continue
+		}
+		if err := syncDirectory(filepath.Join(to, shard)); err != nil {
+			return err
+		}
+		profile.mark("assetDirSync")
 	}
-	return syncDir(to)
+	err := syncDirectory(to)
+	profile.mark("assetDirSync")
+	return err
 }
 
 func (s backupStore) inspect(id string) (*backupPackage, error) {

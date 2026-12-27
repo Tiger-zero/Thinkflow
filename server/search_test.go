@@ -1,10 +1,12 @@
 package server
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -15,7 +17,14 @@ import (
 )
 
 type searchPlanNode struct {
+	Rows     float64          `json:"Actual Rows"`
+	Loops    float64          `json:"Actual Loops"`
+	Start    float64          `json:"Actual Startup Time"`
+	Total    float64          `json:"Actual Total Time"`
+	Output   []string         `json:"Output"`
 	Type     string           `json:"Node Type"`
+	Subplan  string           `json:"Subplan Name"`
+	Parent   string           `json:"Parent Relationship"`
 	Index    string           `json:"Index Name"`
 	Table    string           `json:"Relation Name"`
 	Hit      int              `json:"Shared Hit Blocks"`
@@ -58,7 +67,28 @@ func TestSearchSubtree(t *testing.T) {
 	}
 }
 
+// EXPLAIN VERBOSE repeats child expressions at parent nodes. Count the
+// rows at the lowest projection, never logging the expressions themselves.
+func (p searchPlanNode) snippetRows() float64 {
+	var count float64
+	for _, child := range p.Children {
+		count += child.snippetRows()
+	}
+	if count != 0 {
+		return count
+	}
+	for _, expression := range p.Output {
+		if strings.Contains(strings.ToLower(expression), "substring(") {
+			return p.Rows * p.Loops
+		}
+	}
+	return 0
+}
+
 func (p searchPlanNode) steps() []string {
+	if p.Loops == 0 {
+		return nil // A planned scan need not have executed.
+	}
 	name := p.Index
 	if name == "" {
 		name = p.Table
@@ -70,12 +100,53 @@ func (p searchPlanNode) steps() []string {
 	return rows
 }
 
-// Run explicitly: the 30,000-block fixture is intended to measure the live
-// PostgreSQL plan, not to impose timing thresholds on a shared CI runner.
+// PostgreSQL reports inclusive times per loop. Only subtract adjacent
+// nodes within the same loop; a Gather Merge can have multiple sort workers.
+func (p searchPlanNode) sortStages(name string) string {
+	if p.Loops == 0 {
+		return name + "=skipped"
+	}
+	for p.Type != "Sort" && len(p.Children) == 1 {
+		p = p.Children[0]
+	}
+	if p.Type != "Sort" || len(p.Children) != 1 || p.Children[0].Loops != p.Loops {
+		return name + "=unavailable"
+	}
+	filter := p.Children[0].Total
+	return fmt.Sprintf("%s_filter=%.3fms %s_sort=%.3fms %s_loops=%.0f", name, filter, name, p.Total-filter, name, p.Loops)
+}
+
+func (p searchPlanNode) stages() string {
+	var initial, global, selected searchPlanNode
+	for _, child := range p.Children {
+		switch child.Subplan {
+		case "CTE initial":
+			initial = child
+		case "CTE global_hits":
+			global = child
+		default:
+			if child.Parent == "Subquery" {
+				selected = child
+			}
+		}
+	}
+	if initial.Type != "Limit" || global.Type != "Limit" || selected.Type != "Limit" || selected.Loops != 1 || p.snippetRows() > p.Rows {
+		return "stages=unavailable"
+	}
+	return fmt.Sprintf("%s %s excerpt=%.3fms", initial.sortStages("initial"), global.sortStages("global"), p.Total-selected.Total)
+}
+
+// Measure the live PostgreSQL plan without imposing timing thresholds on CI.
 func TestSearchPlan(t *testing.T) {
 	if os.Getenv("RUN_SEARCH_PLAN") != "1" {
-		t.Skip("set RUN_SEARCH_PLAN=1 for the 30,000-block measurement")
+		t.Skip("set RUN_SEARCH_PLAN=1 for the 30,000- and 300,000-block measurements")
 	}
+	for _, pages := range []int{150, 1500} {
+		t.Run(fmt.Sprint(pages*200), func(t *testing.T) { measureSearchPlan(t, pages) })
+	}
+}
+
+func measureSearchPlan(t *testing.T, pages int) {
 	a := testApp(t)
 	ctx := t.Context()
 	owner := uuid.NewString()
@@ -83,7 +154,7 @@ func TestSearchPlan(t *testing.T) {
 		if _, err := tx.Exec(ctx, "INSERT INTO users(id,username,password_hash) VALUES($1,'检索测试','test')", owner); err != nil {
 			return err
 		}
-		for i := range 150 {
+		for i := range pages {
 			content := make([]editorNode, 200)
 			for j := range content {
 				marker := "风管组件"
@@ -127,22 +198,23 @@ func TestSearchPlan(t *testing.T) {
 	if err := tx.QueryRow(ctx, "SELECT current_setting('server_version'),datctype FROM pg_database WHERE datname=current_database()").Scan(&version, &locale); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("PostgreSQL %s locale=%s documents=150 blocks=30000", version, locale)
-	measure := func(profile, term string) {
+	t.Logf("PostgreSQL %s locale=%s documents=%d blocks=%d", version, locale, pages, pages*200)
+	measure := func(profile, term string, matches int) {
 		t.Helper()
 		sql, pattern := searchQuery(term, false, false, "")
-		var report []struct {
+		type sample struct {
 			Execution float64        `json:"Execution Time"`
 			Plan      searchPlanNode `json:"Plan"`
 		}
-		var samples []float64
+		var samples []sample
 		for i := range 8 {
-			err := tx.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+sql, owner, pattern, term).Scan(&report)
+			var report []sample
+			err := tx.QueryRow(ctx, "EXPLAIN (ANALYZE, VERBOSE, BUFFERS, FORMAT JSON) "+sql, owner, pattern, term).Scan(&report)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if i != 0 {
-				samples = append(samples, report[0].Execution)
+				samples = append(samples, report[0])
 			}
 		}
 		rows, err := tx.Query(ctx, sql, owner, pattern, term)
@@ -153,22 +225,101 @@ func TestSearchPlan(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(hits) != 15 {
-			t.Fatalf("%s %q: %d hits", profile, term, len(hits))
+		if len(hits) != min(100, matches) {
+			t.Fatalf("%s: %d hits", profile, len(hits))
 		}
-		slices.Sort(samples)
-		plan := report[0].Plan
-		t.Logf("%s %s hits=%d median=%.3fms p95=%.3fms shared buffers hit=%d read=%d plan=%v",
-			profile, term, len(hits), samples[3], samples[6], plan.Hit, plan.Read, plan.steps())
+		for i, hit := range hits {
+			if hit.BlockID == nil || !strings.Contains(hit.Text, term) {
+				t.Fatalf("%s: missing block or excerpt at %d", profile, i)
+			}
+		}
+		slices.SortFunc(samples, func(a, b sample) int { return cmp.Compare(a.Execution, b.Execution) })
+		median := samples[len(samples)/2]
+		plan := median.Plan
+		t.Logf("%s matches=%d hits=%d n=%d median=%.3fms max=%.3fms startup=%.3fms %s snippets=%.0f buffers_hit=%d buffers_read=%d plan=%v",
+			profile, matches, len(hits), len(samples), median.Execution, samples[len(samples)-1].Execution, plan.Start, plan.stages(), plan.snippetRows(), plan.Hit, plan.Read, plan.steps())
+		for _, s := range samples {
+			if n := s.Plan.snippetRows(); n != float64(len(hits)) {
+				t.Errorf("%s: projected snippets for %.0f rows, expected %d", profile, n, len(hits))
+				break
+			}
+		}
 	}
-	for _, term := range []string{"盒", "电控", "电控盒"} {
-		measure("with-trgm", term)
+	rare := pages / 10
+	for i, term := range []string{"盒", "电控", "电控盒"} {
+		measure(fmt.Sprintf("%d-low", i+1), term, rare)
+	}
+	measure("1-high", "录", pages*200)
+	measure("2-high", "记录", pages*200)
+	measure("3-high", "风管组", pages*200-rare)
+	for i, term := range []string{"锚", "锚链", "锚链环"} {
+		measure(fmt.Sprintf("%d-zero", i+1), term, 0)
+	}
+	if pages != 150 {
+		return
 	}
 	// All DDL here is rolled back, exclusively in a new database created by testApp.
 	if _, err = tx.Exec(ctx, "DROP INDEX blocks_search,pages_search"); err != nil {
 		t.Fatal(err)
 	}
-	measure("without-trgm", "电控盒")
+	measure("without-trgm", "电控盒", rare)
+}
+
+func TestSearchSourceOrderAndExcerpts(t *testing.T) {
+	a := testApp(t)
+	c, other := newPagesClient(t, a), newPagesClient(t, a)
+	const term = "电控盒"
+	longText := strings.Repeat("甲", 45) + term + strings.Repeat("乙", 130)
+	excerpt := strings.Repeat("甲", 24) + term + strings.Repeat("乙", 98)
+	var asset string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO assets(owner_id,name,mime,size,sha256,ocr_text)
+        SELECT user_id,'sample','image/png',12,repeat('a',64),$2 FROM auth_sessions WHERE token_hash=$1 RETURNING id`,
+		sessionDigest(c.cookie.Value), longText).Scan(&asset); err != nil {
+		t.Fatal(err)
+	}
+	first, second, image := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	paragraph := func(id, text string) M {
+		return M{"type": "paragraph", "attrs": M{"id": id}, "content": []M{{"type": "text", "text": text}}}
+	}
+	doc := M{"type": "doc", "content": []M{
+		M{"type": "image", "attrs": M{"id": image, "src": "/api/assets/" + asset}},
+		paragraph(first, longText), paragraph(second, term),
+	}}
+	title := "B" + longText
+	id := parsePageResult[pageMeta](t, c.call(t, "POST", "pages", M{"title": title, "doc": doc}, 201)).ID
+	// Same title and timestamp must still produce a stable page order.
+	names := []string{c.create(t, "A"+term, nil), c.create(t, "A"+term, nil)}
+	slices.Sort(names)
+	deleted := c.create(t, term, nil)
+	c.call(t, "DELETE", "pages/"+deleted, nil, 200)
+	other.call(t, "POST", "pages", M{"title": term, "doc": M{"type": "doc", "content": []M{paragraph(uuid.NewString(), term)}}}, 201)
+	if _, err := a.db.Exec(t.Context(), `UPDATE pages SET created_at='2020-02-29T00:00:00Z',
+        updated_at=CASE WHEN id=$1 THEN TIMESTAMPTZ '2020-02-29T23:59:59Z' ELSE TIMESTAMPTZ '2020-02-29T00:00:00Z' END`, id); err != nil {
+		t.Fatal(err)
+	}
+	a1 := searchHit{names[0], nil, "A" + term, "A" + term}
+	a2 := searchHit{names[1], nil, "A" + term, "A" + term}
+	b := searchHit{id, nil, title, title}
+	blocks := []searchHit{{id, &first, title, excerpt}, {id, &second, title, term}}
+	ocr := searchHit{id, &image, title, "图片文字 · " + excerpt}
+	const dates = "&from=2020-02-29T00:00:00Z&until=2020-03-01T00:00:00Z"
+	check := func(suffix string, want ...searchHit) {
+		t.Helper()
+		w := c.request("GET", "search?q="+url.QueryEscape(term)+suffix, nil)
+		if w.Code != 200 {
+			t.Fatalf("search returned %d", w.Code)
+		}
+		hits := parsePageResult[[]searchHit](t, w.Body.Bytes())
+		if !reflect.DeepEqual(hits, want) {
+			t.Fatalf("incorrect order, location or excerpt (%d hits, want %d)", len(hits), len(want))
+		}
+	}
+	check("", a1, a2, b, blocks[0], blocks[1], ocr)
+	check(dates+"&dateField=created", a1, a2, b, blocks[0], blocks[1], ocr)
+	check(dates+"&dateField=updated", b, a1, a2, blocks[0], blocks[1], ocr)
+	check("&kind=blocks", blocks...)
+	check("&kind=titles", a1, a2, b)
+	check("&root="+id+dates, b, blocks[0], blocks[1], ocr)
 }
 
 func TestSearchByCreation(t *testing.T) {
@@ -218,10 +369,10 @@ func TestSearchLocalDateBoundary(t *testing.T) {
 			}
 
 			c := newPagesClient(t, a)
-			page := func(parent, created any) string {
+			page := func(parent, created any, updated time.Time) string {
 				t.Helper()
 				id := c.create(t, "data", parent)
-				if _, err := a.db.Exec(t.Context(), "UPDATE pages SET created_at=$1 WHERE id=$2", created, id); err != nil {
+				if _, err := a.db.Exec(t.Context(), "UPDATE pages SET created_at=$1,updated_at=$2 WHERE id=$3", created, updated, id); err != nil {
 					t.Fatal(err)
 				}
 				return id
@@ -234,12 +385,13 @@ func TestSearchLocalDateBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			root := page(nil, start)
-			page(root, start.Add(-time.Microsecond))
-			last := page(root, end.Add(-time.Microsecond))
-			page(root, end)
-			page(root, nil)
-			outside := page(nil, start.Add(time.Hour))
+			root := page(nil, start, start)
+			before, last := start.Add(-time.Microsecond), end.Add(-time.Microsecond)
+			updated := page(root, before, last)
+			created := page(root, last, before)
+			page(root, end, end)
+			page(root, nil, end)
+			outside := page(nil, start.Add(time.Hour), start.Add(time.Hour))
 
 			check := func(want ...string) {
 				t.Helper()
@@ -249,12 +401,16 @@ func TestSearchLocalDateBoundary(t *testing.T) {
 					got = append(got, h.PageID)
 				}
 				if !slices.Equal(got, want) {
-					t.Fatalf("root=%q: got %v, want %v", q.Get("root"), got, want)
+					t.Fatalf("unexpected %s boundary or order (scoped=%t, hits=%d)", q.Get("dateField"), q.Has("root"), len(hits))
 				}
 			}
-			check(last, outside, root)
+			check(created, outside, root)
+			q.Set("dateField", "updated")
+			check(updated, outside, root)
 			q.Set("root", root)
-			check(last, root)
+			check(updated, root)
+			q.Set("dateField", "created")
+			check(created, root)
 		})
 	}
 }

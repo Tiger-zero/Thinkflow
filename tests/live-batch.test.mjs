@@ -4,7 +4,7 @@ import { getEventListeners } from 'node:events'
 import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate, removeAwarenessStates } from 'y-protocols/awareness'
 import { caretAwareness, hasPeers, liveFlushDelay, watchPresence } from '../web/liveBatch.ts'
 import { HocuspocusProviderWebsocket, MessageType } from '@hocuspocus/provider'
-import { Doc } from 'yjs'
+import { applyUpdate, Doc, encodeStateAsUpdate, XmlElement } from 'yjs'
 import { createEncoder, toUint8Array, writeVarString, writeVarUint } from 'lib0/encoding'
 import { createDecoder, readVarString, readVarUint, readVarUint8Array } from 'lib0/decoding'
 import { readSyncMessage, writeSyncStep1 } from 'y-protocols/sync'
@@ -475,4 +475,115 @@ test('overlap starts batching but never holds a receipt, cursor deadline, explic
   tick(500)
   assert.equal(sent.length, 6)
   assert.equal(socket.document.getText('body').toString(), '甲乙丙丁戊己')
+})
+
+function groupRoom(t) {
+  const room = peerRoom(t)
+  const {socket, sent} = room
+  const third = new Doc()
+  const presence = new Awareness(third)
+  presence.setLocalStateField('user', {name:'第三人'})
+  t.after(() => third.destroy())
+  applyAwarenessUpdate(socket.awareness, encodeAwarenessUpdate(presence, [presence.clientID]), socket)
+  assert.equal(socket.awareness.getStates().size, 3)
+  socket.flushPendingUpdates()
+  sent.length = 0
+  const root = socket.document.getXmlFragment('default')
+  const fragment = third.getXmlFragment('default')
+  const receive = n => {
+    fragment.insert(0, Array.from({length:n}, () => new XmlElement('paragraph')))
+    applyUpdate(socket.document, encodeStateAsUpdate(third), socket)
+    assert.equal(root.length,fragment.length)
+  }
+  return {...room, receive, presence}
+}
+
+test('three active editors share a fixed window without treating an older receipt as a save', async t => {
+  const {socket, sent, edit, remote, receive} = groupRoom(t)
+  const tick = ms => t.mock.timers.tick(ms)
+  await edit('甲', Infinity)
+  socket.decrementUnsyncedChanges()
+  await edit('乙', 150)
+  assert.equal(sent.length, 2)
+  receive(1024)
+  await edit('丙', 150)
+  assert.equal(socket.unsyncedChanges, 2)
+  socket.decrementUnsyncedChanges()
+  assert.equal(socket.unsyncedChanges, 1)
+  assert.equal(sent.length, 2)
+  tick(90)
+  await edit('丁', 90)
+  tick(89)
+  assert.equal(sent.length, 2)
+  tick(1)
+  assert.equal(sent.length, 3)
+  assert.equal(socket.hasUnsyncedChanges, true)
+  for (const bytes of sent) {
+    const msg = createDecoder(bytes)
+    assert.equal(readVarString(msg),'room')
+    assert.equal(readVarUint(msg),MessageType.Sync)
+    readSyncMessage(msg,createEncoder(),remote,socket)
+  }
+  assert.equal(remote.getText('body').toString(),'甲乙丙丁')
+  socket.decrementUnsyncedChanges()
+  assert.equal(socket.hasUnsyncedChanges, false)
+  await edit('戊', 350)
+  assert.equal(sent.length, 4)
+  await edit('己', 70)
+  socket.flushPendingUpdates()
+  assert.equal(sent.length, 5)
+  await edit('庚', 70)
+  socket.onClose()
+  tick(500)
+  assert.equal(sent.length, 5)
+  assert.equal(socket.document.getText('body').toString(),'甲乙丙丁戊己庚')
+})
+
+test('short documents and stale remote activity keep the ordinary receipt path', async t => {
+  const {socket, sent, edit, receive} = groupRoom(t)
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  receive(1023)
+  await edit('甲', 150)
+  assert.equal(sent.length, 1)
+  socket.decrementUnsyncedChanges()
+  receive(1)
+  now += 501
+  await edit('乙', 150)
+  assert.equal(sent.length, 2)
+  socket.decrementUnsyncedChanges()
+  receive(1)
+  socket.resetPeerPace()
+  await edit('丙', 150)
+  assert.equal(sent.length, 3)
+})
+
+test('initial sync and departed participants do not trigger active editing delays', async t => {
+  const {socket, sent, edit, receive, presence} = groupRoom(t)
+  socket.synced = false
+  receive(1024)
+  socket.synced = true
+  await edit('甲', 150)
+  assert.equal(sent.length, 1)
+  socket.decrementUnsyncedChanges()
+  receive(1)
+  removeAwarenessStates(socket.awareness, [presence.clientID], socket)
+  presence.setLocalStateField('user', {name:'重连'})
+  applyAwarenessUpdate(socket.awareness, encodeAwarenessUpdate(presence, [presence.clientID]), socket)
+  assert.equal(socket.awareness.getStates().size, 3)
+  await edit('乙', 150)
+  assert.equal(sent.length, 2)
+})
+
+test('a remote edit mid-batch does not suppress an already scheduled receipt flush', async t => {
+  const {socket, sent, edit, receive} = groupRoom(t)
+  await edit('甲', Infinity)
+  await edit('乙', 100)
+  receive(1024)
+  await edit('丙', 15)
+  assert.equal(sent.length, 1)
+  assert.equal(socket.unsyncedChanges, 2)
+  socket.decrementUnsyncedChanges()
+  assert.equal(sent.length, 2)
+  assert.equal(socket.unsyncedChanges, 1)
 })
