@@ -6,9 +6,7 @@ import { Client } from 'pg'
 
 const { E2E_ORIGIN: baseURL, E2E_USER: username, E2E_PASSWORD: password,
   THINKFLOW_PROFILE_DATABASE_URL: connectionString } = process.env
-assert(process.env.THINKFLOW_PROFILE_DISPOSABLE === '1' && baseURL && username && password)
 const keys = Number(process.env.THINKFLOW_PROFILE_KEYS ?? 12)
-assert(Number.isSafeInteger(keys) && keys >= 2 && keys <= 500)
 const count = 5000, offset = count / 2, seed = '云端笔记与长文编辑器', chars = '甲乙丙'
 const saved = page => page.locator('.live-bar[data-saved=true]').waitFor()
 const online = group => Promise.all(group.map(page =>
@@ -84,10 +82,20 @@ function observe(host, {offset, seed, chars, writer}) {
 }
 
 let stage = 'setup'
-let db, browser
+let db, browser, result, failure
+// Playwright and database errors may contain URLs, link fragments or document data.
+function fail(error) {
+  failure ??= {stage, failed:1, timeout:error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT'}
+  process.exitCode = 1
+}
 try {
-  db = connectionString && new Client({connectionString})
-  if (db) await db.connect()
+  assert(process.env.THINKFLOW_PROFILE_DISPOSABLE === '1' && baseURL && username && password)
+  assert(Number.isSafeInteger(keys) && keys >= 2 && keys <= 500)
+  if (connectionString) {
+    db = new Client({connectionString})
+    db.on('error', fail)
+    await db.connect()
+  }
   browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH})
   const pages = await Promise.all(Array.from(chars, () => browser.newPage({
     baseURL, viewport:{width:1440,height:950}, serviceWorkers:'block', locale:'zh-CN',
@@ -245,16 +253,13 @@ try {
   assert.equal(doc.content.length, count)
   for (const [i,n] of lengths.entries())
     assert(doc.content[offset+i].content.map(part => part.text).join('') === seed + chars[i].repeat(n))
-  console.log(JSON.stringify({...metrics, rejected:true, revoked:true}, (_,v) =>
-    typeof v === 'number' ? Math.round(v*1000)/1000 : v))
+  result = {...metrics, rejected:true, revoked:true}
 } catch (error) {
-  // Playwright stack traces may contain a URL, link fragment or document data.
-  console.error(JSON.stringify({stage, failed:1, timeout:error.name === 'TimeoutError', line:Number(error.stack?.match(/profile-live-three\.mjs:(\d+)/)?.[1])}))
-  process.exitCode = 1
+  fail(error)
 } finally {
-  const cleanup = await Promise.allSettled([browser?.close(),db?.end()])
-  if (cleanup.some(r => r.status === 'rejected')) {
-    console.error(JSON.stringify({stage:'cleanup',failed:1}))
-    process.exitCode = 1
-  }
+  stage = 'cleanup'
+  try { await browser?.close() } catch (error) { fail(error) }
+  try { await db?.end() } catch (error) { fail(error) }
 }
+if (failure) console.error(JSON.stringify(failure))
+else console.log(JSON.stringify(result, (_,v) => typeof v === 'number' ? Math.round(v*1000)/1000 : v))

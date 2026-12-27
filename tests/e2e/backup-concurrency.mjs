@@ -12,12 +12,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { downCompose, psqlArgs, runCompose, writeTestCompose } from './compose-helper.mjs'
 
 const local = process.argv[2] === '--local'
-if (local) assert.equal(process.env.THINKFLOW_PROFILE_DISPOSABLE, '1', '本地演练需要显式指定可丢弃实例')
 const project = 'thinkflow-concurrent-' + randomUUID()
-const dir = await mkdtemp(join(tmpdir(), project + '-'))
 const compose = (...args) => runCompose(dir, project, args)
 const psql = psqlArgs(project)
-let pool, browser
+let dir, pool, browser
 async function scalar(sql) {
   if (pool) return String((await pool.query({ text: sql, rowMode: 'array' })).rows[0][0])
   return compose('exec', '-T', 'postgres', ...psql, '-c', sql)
@@ -30,13 +28,14 @@ async function waitForLock(where, min = 1) {
     if (await locks(where) >= min) return
     await delay(100)
   } while (performance.now() < deadline)
-  assert.fail('未观测到预期锁 ' + where)
+  throw new DOMException('未观测到预期锁', 'TimeoutError')
 }
 
 async function blockDump() {
   const sql = "BEGIN; SET LOCAL idle_in_transaction_session_timeout='60s'; LOCK TABLE assets IN ACCESS EXCLUSIVE MODE;"
   if (pool) {
     const client = await pool.connect()
+    client.on('error', fail)
     try { await client.query(sql) }
     catch (err) { client.release(true); throw err }
     return async () => {
@@ -45,13 +44,14 @@ async function blockDump() {
     }
   }
   const blocker = spawn('docker', ['exec', '-i', compose('ps', '-q', 'postgres'), ...psql], {
-    stdio: ['pipe', 'ignore', 'inherit'],
+    stdio: ['pipe', 'ignore', 'ignore'],
   })
-  const closed = once(blocker, 'close')
+  blocker.stdin.on('error', fail)
+  const closed = once(blocker, 'close').catch(fail)
   blocker.stdin.write(sql + '\n')
   return async () => {
     blocker.stdin.end('ROLLBACK;\n')
-    assert.equal((await closed)[0], 0)
+    assert.equal((await closed)?.[0], 0)
   }
 }
 
@@ -129,23 +129,29 @@ async function openPeers(origin, cookie, api) {
 
 const writes = []
 let readMs, healthMs, liveStats, failedRequests = 0
-function report(failed, profile) {
-  console.log('C01', JSON.stringify({ ...profile, failed, failedRequests, readMs, healthMs,
-    completedWrites:writes.length, maxWriteMs:writes.length ? Math.max(...writes) : null, ...liveStats }))
+let stage = 'setup', failure, profile
+// Never print raw URLs, Playwright errors, assertions or database diagnostics.
+function fail(error) {
+  failure ??= { stage, timeout: error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT' }
+  process.exitCode = 1
 }
 try {
+  if (local) assert.equal(process.env.THINKFLOW_PROFILE_DISPOSABLE, '1', '本地演练需要显式指定可丢弃实例')
+  dir = await mkdtemp(join(tmpdir(), project + '-'))
   let origin, user
   if (local) {
     const { E2E_ORIGIN, E2E_USER: username, E2E_PASSWORD: password, DATABASE_URL } = process.env
     assert(E2E_ORIGIN && username && password && DATABASE_URL)
     origin = new URL(E2E_ORIGIN).origin
     const db = new URL(DATABASE_URL)
+    assert(['postgres:', 'postgresql:'].includes(db.protocol) && db.searchParams.getAll('host').length <= 1)
     const host = db.searchParams.get('host') || db.hostname
     const loopback = ['127.0.0.1', 'localhost', '[::1]']
     assert(loopback.includes(new URL(origin).hostname) && (host.startsWith('/') || loopback.includes(host)),
       '本地演练仅适用于回环地址和隔离数据库')
     const { Pool } = await import('pg')
     pool = new Pool({ connectionString: DATABASE_URL })
+    pool.on('error', fail)
     user = { username, password }
   } else {
     await writeTestCompose(dir, project)
@@ -170,6 +176,7 @@ try {
     if (path === 'login') cookie = response.headers.getSetCookie()[0].split(';')[0]
     return response.json()
   }
+  stage = 'preflight'
   await api('login', 'POST', user)
   const initial = (await api('pages')).length
   if (local) {
@@ -178,19 +185,22 @@ try {
       '本地演练需要无页面和附件的测试库')
   }
   // Fixed 1 MiB fixture, 16 distinct hashes in 14 child directories.
+  stage = 'fixtures'
   for (let i = 0; i < 16; i++) {
     const form = new FormData()
     form.append('file', new Blob([Buffer.alloc(65536, i)]), 'backup.bin')
     await api('assets', 'POST', form)
   }
+  stage = 'peers'
   const live = await openPeers(origin, cookie, api)
   const { id, instanceId } = await api('pages', 'POST', { title: '并发读取', doc: doc('备份前') })
   const path = 'pages/' + id
   const table = "locktype='relation' AND relation='assets'::regclass"
   const waiting = "locktype='advisory' AND objid=792614 AND mode='ShareLock' AND NOT granted"
+  stage = 'lock'
   const release = await blockDump()
   const requests = []
-  let failure, results, overlap = false
+  let results, overlap = false
   // Observe early HTTP failures immediately so we can always release the lock.
   function enqueue(...args) {
     const start = performance.now()
@@ -198,21 +208,24 @@ try {
     requests.push(api(...args).then(value => {
       if (write) writes.push(performance.now() - start)
       return value
-    }).catch(err => { failedRequests++; failure ??= err }))
+    }).catch(err => { failedRequests++; fail(err) }))
   }
   try {
     await waitForLock(table + " AND mode='AccessExclusiveLock' AND granted")
+    stage = 'backup'
     enqueue('backups', 'POST')
     await waitForLock(table + " AND mode='AccessShareLock' AND NOT granted")
     if (live) {
       await live.edit()
       await waitForLock(waiting)
     }
+    stage = 'queue'
     enqueue(path + '/content', 'PUT', {
       baseVersion: 1, baseInstanceId: instanceId, key: randomUUID(), doc: doc('备份后'),
     })
     for (let i = 1; i <= 16; i++) enqueue('pages', 'POST', { title: '排队写入 ' + i })
     await waitForLock(waiting, 8)
+    stage = 'read'
     const start = performance.now()
     const [page, health] = await Promise.all([
       api(path, 'GET', undefined, 5000).then(p => { readMs = performance.now() - start; return p }),
@@ -228,11 +241,13 @@ try {
     overlap = true
   } finally {
     await release()
-    const committed = overlap && live?.checkCommitted().catch(err => { failure ??= err })
+    if (overlap) stage = 'commit'
+    const committed = overlap && live?.checkCommitted().catch(fail)
     results = await Promise.all(requests)
     liveStats = await committed
   }
   if (failure) throw failure
+  stage = 'verify'
   const [backup, saved, ...created] = results
   const verified = await api('backups/' + backup.id + '/verify', 'POST')
   assert.equal(verified.assets, 16)
@@ -249,18 +264,18 @@ try {
   created.forEach((page, i) => assert.equal(pages.find(p => p.id === page.id)?.title, '排队写入 ' + (i + 1)))
   assert.equal(writes.length, 17)
   if (live) assert.equal(liveStats.reconnects, 0)
-  report(false, backup.profile)
-  console.log('PASS 备份持锁期间读取和健康检查通过，解锁后校验备份及排队写入')
+  profile = backup.profile
 } catch (error) {
-  report(true)
-  throw error
+  fail(error)
 } finally {
+  stage = 'cleanup'
+  try { await browser?.close() } catch (error) { fail(error) }
   try {
-    await browser?.close()
-  } finally {
-    try {
-      if (local) await pool?.end()
-      else downCompose(dir, project)
-    } finally { await rm(dir, { recursive: true, force: true }) }
-  }
+    if (local) await pool?.end()
+    else if (dir) downCompose(dir, project)
+  } catch (error) { fail(error) }
+  try { if (dir) await rm(dir, { recursive: true, force: true }) } catch (error) { fail(error) }
 }
+console.log('C01', JSON.stringify({ ...(failure ?? profile), failed:!!failure, failedRequests, readMs, healthMs,
+  completedWrites:writes.length, maxWriteMs:writes.length ? Math.max(...writes) : null, ...liveStats }))
+if (!failure) console.log('PASS 备份持锁期间读取和健康检查通过，解锁后校验备份及排队写入')
