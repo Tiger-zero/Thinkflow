@@ -28,9 +28,42 @@ func (c *collaboration) previousIndex(room string, seq int64) *roomIndex {
 	return nil
 }
 
-func (c *collaboration) rememberIndex(next roomIndex) {
+// Register while holding the page lock. Publish only after COMMIT, and
+// only if no later writer or room retirement has superseded this callback.
+func (c *collaboration) stageIndex(next roomIndex) func(bool) {
+	c.mu.Lock()
+	if c.staged == nil {
+		c.staged = make(map[string]*roomIndex)
+	}
+	c.staged[next.room] = &next
+	c.mu.Unlock()
+	return func(committed bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.staged[next.room] == &next {
+			delete(c.staged, next.room)
+		} else {
+			// The later writer may have rolled back. A superseded commit
+			// still invalidates older indexes but must never publish its own.
+			next.blocks = nil
+		}
+		if committed {
+			c.rememberIndex(next)
+		}
+	}
+}
+
+func (c *collaboration) discardIndexes(rooms []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for _, room := range rooms {
+		delete(c.staged, room)
+	}
+	c.indexes = slices.DeleteFunc(c.indexes, func(entry roomIndex) bool { return slices.Contains(rooms, entry.room) })
+}
+
+// Caller holds c.mu.
+func (c *collaboration) rememberIndex(next roomIndex) {
 	for i, entry := range c.indexes {
 		if entry.room == next.room {
 			if entry.seq >= next.seq {
@@ -39,6 +72,9 @@ func (c *collaboration) rememberIndex(next roomIndex) {
 			c.indexes = slices.Delete(c.indexes, i, i+1)
 			break
 		}
+	}
+	if next.blocks == nil {
+		return // oversized or superseded snapshot
 	}
 	if len(c.indexes) >= 4 {
 		c.indexes = slices.Delete(c.indexes, 0, 1)
