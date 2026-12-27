@@ -179,20 +179,27 @@ func TestLiveBinaryCommitAndCheckpoint(t *testing.T) {
 		t.Fatal("changed history", archived, err)
 	}
 
+	// An unchanged projection can carry a new Yjs state or new authorship.
+	state[2]++
+	if result := send(patch(reader, 4, 1, "新乙"), false, false, 200); result["seq"] != float64(5) {
+		t.Fatal(result)
+	}
+	verify(5, true, "甲<>&", "新乙")
+
 	// A rich owner snapshot cannot qualify for any following guest patch.
 	rich := plainBody(ids, "甲<>&", "新乙")
 	rich.Content[0].Attrs["private"] = "保留"
-	unsafe := full(4, rich)
+	unsafe := full(5, rich)
 	unsafe["ticket"] = reader.Permit
 	send(unsafe, false, false, 400)
-	verify(4, false, "甲<>&", "新乙")
-	send(full(4, rich), false, false, 200)
-	if send(patch(reader, 5, 1, "拒绝增量"), false, false, 200)["needDoc"] != true {
+	verify(5, true, "甲<>&", "新乙")
+	send(full(5, rich), false, false, 200)
+	if send(patch(reader, 6, 1, "拒绝增量"), false, false, 200)["needDoc"] != true {
 		t.Fatal("rich snapshot reused")
 	}
-	verify(5, false, "甲<>&", "新乙")
+	verify(6, true, "甲<>&", "新乙")
 	grantLink(t, owner, id, "read")
-	send(patch(reader, 5, 0, "已撤销"), false, false, 403)
+	send(patch(reader, 6, 0, "已撤销"), false, false, 403)
 }
 
 func TestLiveBinaryFrameValidation(t *testing.T) {

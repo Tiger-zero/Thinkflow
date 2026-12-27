@@ -67,7 +67,9 @@ func (room liveRoom) snapshot(ctx context.Context, tx pgx.Tx, result M, stateOnl
 // the page lock. A plain text replacement cannot change tasks or links.
 // Fall back to normal reconciliation if the derived row needs repair.
 func (room liveRoom) indexCommit(ctx context.Context, tx pgx.Tx, doc document, p *liveParagraph) error {
-	if p != nil {
+	// Replacing text with itself can still change Yjs state. In that
+	// case go straight to the normal no-op-aware reconciliation.
+	if p != nil && room.prior.blocks[*p.Index].Body != p.Text {
 		tag, err := tx.Exec(ctx, `UPDATE blocks SET body=$3
 			WHERE page_id=$1 AND id=$2 AND ordinal=$4 AND type='paragraph'
 			AND linked_pages='{}' AND NOT task_done AND task_state='' AND task_date='' AND image_asset IS NULL
