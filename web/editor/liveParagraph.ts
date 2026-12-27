@@ -3,8 +3,9 @@ import { Plugin, PluginKey, TextSelection, type Selection, type Transaction } fr
 import { ReplaceStep } from '@tiptap/pm/transform'
 import { absolutePositionToRelativePosition, getRelativeSelection, updateYFragment, ySyncPluginKey, type ProsemirrorBinding } from '@tiptap/y-tiptap'
 import { createRelativePositionFromTypeIndex, XmlElement, XmlText } from 'yjs'
+import { isRemotePlainParagraph } from './remoteParagraph.js'
 
-const key = new PluginKey('live-paragraph')
+const key = new PluginKey<boolean>('live-paragraph')
 
 function plain(node: Node) {
   return node.childCount === 0 ||
@@ -79,6 +80,19 @@ function textCaret(anchor: ReturnType<typeof createRelativePositionFromTypeIndex
   }
 }
 
+// A remote projection invalidates the root but repopulates child mappings.
+// Only reattach it when every sibling matches the exact projected node, in
+// order. Otherwise y-tiptap must reconcile the document in full.
+function restoreRoot(binding: ProsemirrorBinding, doc: Node) {
+  const { type, mapping } = binding
+  if (mapping.has(type) || type.length !== doc.childCount) return
+  let matched = 0
+  type.forEach((child, index) => {
+    if (child instanceof XmlElement && mapping.get(child) === doc.child(index)) matched++
+  })
+  if (matched === doc.childCount) mapping.set(type, doc)
+}
+
 // @tiptap/y-tiptap 3.3.3 supplies verified local transactions to this
 // binding hook inside its own mutex and undo-aware Yjs transaction. Reuse
 // the library's text reconciliation and selection capture at paragraph scope
@@ -86,18 +100,28 @@ function textCaret(anchor: ReturnType<typeof createRelativePositionFromTypeIndex
 export function liveParagraphPlugin() {
   return new Plugin({
     key,
+    state: {
+      init: () => false,
+      apply: tr => isRemotePlainParagraph(tr),
+    },
     view(view) {
       const binding = ySyncPluginKey.getState(view.state)?.binding
       if (!binding || typeof binding._prosemirrorChanged !== 'function') return {}
       const original = binding._prosemirrorChanged
+      let projected: Node | undefined
       const update: typeof original = (doc, changes) => {
         const sync = ySyncPluginKey.getState(view.state)
         if (view.state.doc !== doc || binding.prosemirrorView !== view ||
             sync?.binding !== binding || sync.isChangeOrigin || sync.isUndoRedoOperation ||
             sync.snapshot != null || sync.prevSnapshot != null || binding.invalidContentError !== null)
           return original.call(binding, doc, changes)
-        // Focus, caret and awareness changes can call the binding with the very
-        // same immutable document. A remote transaction clears this mapping.
+        // Defer the identity walk until the next write or cursor refresh.
+        // Passive readers may receive many projections in a row.
+        if (projected && !view.composing && projected === (changes ? changes[0]?.before : doc))
+          restoreRoot(binding, projected)
+        projected = undefined
+        // Focus, caret and awareness changes can call the binding with the
+        // very same immutable document.
         if (!changes && binding.mapping.get(binding.type) === doc && binding.type.length === doc.childCount) {
           // A collapsed text selection has identical endpoints. Resolve it
           // once against this transaction's mapping, never a prior snapshot.
@@ -118,6 +142,12 @@ export function liveParagraphPlugin() {
       }
       binding._prosemirrorChanged = update
       return {
+        update({state, composing}) {
+          const sync = ySyncPluginKey.getState(state)
+          projected = !composing && key.getState(state) && sync?.binding === binding &&
+            sync.isChangeOrigin && sync.snapshot == null && sync.prevSnapshot == null &&
+            binding.invalidContentError === null ? state.doc : undefined
+        },
         destroy() {
           if (binding._prosemirrorChanged === update) binding._prosemirrorChanged = original
         },
