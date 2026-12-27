@@ -43,7 +43,7 @@ func TestRestorePendingLiveV005(t *testing.T) {
 	]}`, paragraph, linked)
 	backupSQL(t, a, `INSERT INTO live_documents(page_id,seq,state,pending,guest) VALUES($1,1,'state',$2,true)`, page, pending)
 	backupSQL(t, a, `INSERT INTO blocks(id,page_id,type,body,ordinal) VALUES($1,$2,'paragraph','最后的协作修改',1)`, paragraph, page)
-	id, err := a.performBackup(ctx, false, "")
+	id, err := a.performBackup(ctx, false, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
