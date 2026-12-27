@@ -10,16 +10,20 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { chromium, request } from 'playwright-core'
 import { waitForAsync } from './timed-browser.mjs'
 import { createManual } from './manual.mjs'
-import { dimensions, expandManual, expectedSize, makeTextDoc, quantile, scenarios, trialDoc, validateRun } from './longdoc-samples.mjs'
+import {
+  dimensions, expandManual, expectedSize, failureRows, finishTrial, makeTextDoc,
+  quantile, saveMetrics, scenarios, sentDocument, trialDoc, validateRun,
+} from './longdoc-samples.mjs'
 
 const {E2E_ORIGIN:baseURL, E2E_USER:username, E2E_PASSWORD:password, LONGDOC_PROFILE:profile = 'smoke'} = process.env
 const output = process.env.E2E_OUTPUT || await mkdtemp(join(tmpdir(), 'thinkflow-longdoc-'))
 await mkdir(output, {recursive:true})
 const seed = 'longdoc-v1'
-const rows = []
+let rows = []
 let stage = 'configuration'
 async function json(response) {
   try {
@@ -325,6 +329,117 @@ async function typing(page, scene) {
   return samples
 }
 
+// Capture the native action and the first *transition* back to saved. Never
+// use the initial label or a GET/poll completion as the acknowledgement.
+function observeSave(action) {
+  const trace = window.saveTrace = {events:[], actions:0}
+  const status = document.querySelector('.ws-status')
+  const saved = '已保存到服务器'
+  if (status?.textContent !== saved) throw Error('initial status')
+  window.__thinkflowSaveMark = event => trace.events.push(event)
+  document.addEventListener(action, event => {
+    if (!event.isTrusted) return
+    if (action === 'keydown' && (!event.ctrlKey || event.key !== 'b')) return
+    if (action === 'beforeinput' && event.data !== '校') return
+    if (action !== 'click' && !event.target.matches('.tiptap')) return
+    if (action === 'click' && event.target.closest('button')?.textContent !== '确认移动') return
+    trace.actions++
+    trace.inputAt = performance.now()
+  }, true)
+  let dirty = false
+  new MutationObserver(() => {
+    if (!trace.actions) return
+    if (status.textContent !== saved) dirty = true
+    else if (dirty) trace.uiAt ??= performance.now()
+  }).observe(status, {childList:true, characterData:true, subtree:true})
+}
+
+// Make one trusted action per v1 page. Derive the expected v2 independently
+// of the outgoing body, including the reordered image and table blocks.
+async function performSave(page, scene, expected) {
+  const blocks = expected.content
+  const editor = page.locator('.ws-document .tiptap[contenteditable=true]')
+  await editor.waitFor()
+  if (scene === 'save-move') {
+    const chapters = blocks.filter(n => n.type === 'heading' && n.attrs.level === 2)
+    const [a,b,c] = chapters.slice(1,4).map(n => blocks.indexOf(n))
+    blocks.splice(a,c-a,...blocks.slice(b,c),...blocks.slice(a,b))
+    const outline = page.locator('[data-outline-id="' + chapters[1].attrs.id + '"]')
+    await outline.hover()
+    await outline.getByRole('button',{name:'移动整章',exact:true}).click()
+    const dialog = page.getByRole('dialog',{name:'移动整章'})
+    await dialog.getByLabel('目标章节').selectOption(chapters[2].attrs.id)
+    const position = dialog.getByLabel('放置位置')
+    const after = (await position.locator('option').allTextContents()).find(s => s.includes('后'))
+    assert(after)
+    await position.selectOption({label:after})
+    await page.evaluate(observeSave, 'click')
+    await dialog.getByRole('button',{name:'确认移动'}).click()
+    return {action:'click', changed:1}
+  }
+  const table = scene === 'save-table'
+  const typing = table || scene === 'save-200k'
+  const changed = typing ? 1 : scene === 'save-all' ? blocks.length : Number(scene.slice(5))
+  if (typing) {
+    const paragraph = table ? blocks.find(n => n.type === 'table').content[0].content[0].content[0]
+      : blocks.find(n => n.type === 'paragraph')
+    paragraph.content[0].text += '校'
+  } else {
+    for (const p of blocks.slice(0,changed)) p.content[0].marks = [{type:'bold'}]
+  }
+  await editor.evaluate((root, {table, typing, changed}) => {
+    const nodes = root.querySelectorAll(table ? 'td p' : ':scope > p')
+    const {editor} = root, {view} = editor
+    const last = nodes[changed-1]
+    const end = view.posAtDOM(last, last.childNodes.length)
+    editor.commands.setTextSelection(typing ? end : {from:view.posAtDOM(nodes[0],0), to:end})
+    view.focus()
+  }, {table, typing, changed})
+  const action = typing ? 'beforeinput' : 'keydown'
+  await page.evaluate(observeSave, action)
+  if (typing) await page.keyboard.insertText('校')
+  else await page.keyboard.press('Control+b')
+  return {action, changed}
+}
+
+async function measureSave(page, api, saved, row) {
+  stage = 'save-navigation'
+  const path = '/api/pages/' + saved.id
+  const puts = []
+  page.on('request', req => {
+    if (req.method() === 'PUT' && req.url().endsWith('/content')) puts.push(req)
+  })
+  await page.goto('/p/' + saved.id)
+  const expected = structuredClone(saved.doc)
+  stage = 'save-action'
+  const action = await performSave(page, row.scene, expected)
+  stage = 'save-ui'
+  await page.waitForFunction(() => saveTrace.uiAt !== undefined, undefined, {timeout:15000})
+  stage = 'save-readback'
+  const result = await api.get(path).then(json)
+  assert(result.id === saved.id && result.instanceId === saved.instanceId && result.version === 2)
+  // Normalize only schema defaults (e.g. table cell spans). Require exact
+  // equality of the sent document and the document read from the server.
+  assert(await page.evaluate(({expected, actual}) => {
+    const {schema} = document.querySelector('.ws-document .tiptap').editor
+    const normalize = doc => JSON.stringify(schema.nodeFromJSON(doc).toJSON())
+    return normalize(expected) === normalize(actual)
+  }, {expected, actual:result.doc}))
+  stage = 'save-request'
+  assert(puts.length === 1 && new URL(puts[0].url()).pathname === path + '/content')
+  const body = puts[0].postDataJSON()
+  assert(body.key && body.baseVersion === 1 && body.baseInstanceId === saved.instanceId)
+  assert(isDeepStrictEqual(sentDocument(saved.doc, body), result.doc))
+  if (body.patch) assert(body.patch.paragraphs.length === action.changed)
+  stage = 'save-timing'
+  const {actions, inputAt, uiAt, events} = await page.evaluate(() => saveTrace)
+  assert(actions === 1)
+  const metrics = saveMetrics({inputAt, uiAt, events})
+  assert(body.seq === events[0].seq)
+  Object.assign(row, action, metrics, {inputAt, uiAt, events, puts:puts.length, version:result.version,
+    request:body.patch ? 'patch' : 'full', bytes:puts[0].postDataBuffer().length})
+}
+
 async function measure(browser, api, desktop, fixtures, trial, row) {
   const {scene, id} = trial
   const doc = trialDoc(trial.template, trial.trialSeed)
@@ -351,6 +466,12 @@ async function measure(browser, api, desktop, fixtures, trial, row) {
     const ime = await context.newCDPSession(page)
     let intercepted = false, pageError = false, disconnected = false
     page.on('pageerror', () => { pageError = true })
+    if (scene.startsWith('save-')) {
+      await measureSave(page, api, saved, row)
+      stage = 'browser'
+      assert(!pageError)
+      return
+    }
     if (blocked) await page.route(new URL(image, baseURL).href, async route => {
       intercepted = true
       await gate.promise
@@ -452,8 +573,8 @@ async function measure(browser, api, desktop, fixtures, trial, row) {
 }
 
 async function main() {
-  assert(baseURL && username && password && !process.env.LONGDOC_CASE)
-  const scenes = scenarios(profile, process.env.LONGDOC_N)
+  assert(baseURL && username && password)
+  const scenes = scenarios(profile, process.env.LONGDOC_N, process.env.LONGDOC_CASE)
   const api = await request.newContext({baseURL, extraHTTPHeaders:{origin:baseURL}})
   let browser
   try {
@@ -468,14 +589,14 @@ async function main() {
     for (const trial of fixtures.trials) {
       const {scene, run, trial:index, characters, blocks, images} = trial
       const row = {scene, run, trial:index, characters, blocks, images, drafts:Number(scene === 'offline-draft'),
-        pages:fixtures.pages, browser:browser.version(), visibleMs:null, editableMs:null, imageMs:null,
-        beforeInput2RafMs:null, input2RafMs:null, status:'failed'}
-      rows.push(row)
+        pages:fixtures.pages, browser:browser.version(), status:'failed'}
+      if (!scene.startsWith('save-')) Object.assign(row, {visibleMs:null, editableMs:null, imageMs:null,
+        beforeInput2RafMs:null, input2RafMs:null})
       try {
         await measure(browser, api, desktop, fixtures, trial, row)
-        row.status = 'ok'
+        rows.push(finishTrial(row))
       } catch {
-        row.reason = stage
+        rows.push({...row, reason:stage})
       }
     }
     stage = 'validation'
@@ -493,9 +614,9 @@ try {
   await main()
 } catch {
   process.exitCode = 1
+  rows = failureRows(rows, stage)
   const failures = rows.filter(r => r.status === 'failed')
-  if (!failures.length) rows.push({status:'failed',reason:stage})
-  const reasons = new Set(failures.map(row => row.scene + '/' + row.reason))
+  const reasons = new Set(failures.map(row => row.scene ? row.scene + '/' + row.reason : row.reason))
   console.error('FAIL longdoc', stage, failures.length, 'failed trials', ...reasons)
 } finally {
   await writeFile(join(output, 'longdoc.json'), JSON.stringify(rows, null, 2) + '\n')

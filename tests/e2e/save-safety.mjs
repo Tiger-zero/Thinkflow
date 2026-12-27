@@ -2,12 +2,23 @@
 import { readFile } from 'node:fs/promises'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { after, test } from 'node:test'
+import { after, test as nodeTest } from 'node:test'
 import { launchTimedBrowser, waitForAsync } from './timed-browser.mjs'
 import { diagram } from './manual.mjs'
 
 const { E2E_ORIGIN: baseURL, E2E_USER: username, E2E_PASSWORD: password } = process.env
 assert(baseURL && username && password, '需要 E2E_ORIGIN、E2E_USER 和 E2E_PASSWORD')
+const timing = process.env.E2E_SAVE_TIMING === '1'
+// Playwright errors and deep-equality diffs can include request URLs, text
+// or keys. In diagnostics keep the failing case, kind and source line only.
+const test = !timing ? nodeTest : (name, run) => nodeTest(name, async t => {
+  try { await run(t) }
+  catch (error) {
+    const kind = error instanceof assert.AssertionError ? 'assertion' : error?.name === 'TimeoutError' ? 'timeout' : 'error'
+    const line = error?.stack?.match(/save-safety\.mjs:(\d+):/)?.[1]
+    throw Error('save diagnostic ' + kind + (line ? ' at line ' + line : ''))
+  }
+})
 const desktop = { width: 1320, height: 850 }
 const { browser, closeBrowser } = await launchTimedBrowser('save-safety')
 after(closeBrowser)
@@ -22,10 +33,14 @@ async function fixture(t, ...texts) {
   const context = await browser.newContext({ baseURL, storageState, viewport: desktop, serviceWorkers: 'block' })
   t.after(() => context.close())
   const page = await context.newPage()
+  if (timing) await page.addInitScript(() => {
+    window.saveEvents = []
+    window.__thinkflowSaveMark = event => window.saveEvents.push(event)
+  })
   page.setDefaultTimeout(8000)
   async function api(path, method = 'GET', data) {
     const response = await context.request.fetch('/api/' + path, { method, data })
-    assert(response.ok(), method + ' ' + path + ' HTTP ' + response.status())
+    assert(response.ok(), method + ' HTTP ' + response.status())
     return response.json()
   }
   if (!storageState) {
@@ -51,6 +66,25 @@ async function fixture(t, ...texts) {
   await page.goto('/p/' + id)
   await ready()
   return { page, api, id, path, button, editor, ready, saved, append, server }
+}
+
+// Validate the closed schema before comparing only phase names and counters.
+// A bad event must never appear verbatim in assertion output.
+async function marks(page) {
+  const events = await page.evaluate(() => window.saveEvents)
+  assert(events.length > 0, 'missing save marks')
+  let last = 0
+  return events.map(event => {
+    const {writer, seq, attempt, at, phase, failedPhase} = event
+    assert(Object.keys(event).length === (phase === 'failed' ? 6 : 5))
+    assert(Number.isSafeInteger(writer) && writer > 0 && writer === events[0].writer)
+    assert(Number.isSafeInteger(seq) && seq > 0 && Number.isSafeInteger(attempt) && attempt >= 0)
+    assert(Number.isFinite(at) && at >= last)
+    last = at
+    if (phase === 'failed') assert(['draft','checkpoint','send','cache'].includes(failedPhase))
+    else assert(['edit','draft','checkpoint','send','ack','cache'].includes(phase) && !('failedPhase' in event))
+    return [failedPhase ? 'failed-' + failedPhase : phase, seq, attempt]
+  })
 }
 
 // Stop exactly one request while the user interacts with the editor.
@@ -518,26 +552,145 @@ test('服务器确认后本机更新失败，只提示离线副本未更新', as
   await notice.waitFor()
   assert.match(await notice.innerText(), /离线副本未更新/)
   assert.doesNotMatch(await notice.innerText(), /请立即下载|尚未保存/)
+  if (timing) assert.deepEqual(await marks(page), [
+    ['edit',1,0], ['draft',1,0], ['checkpoint',1,1], ['send',1,1], ['ack',1,1], ['failed-cache',1,1],
+  ])
   assert(await page.evaluate(() => dispatchEvent(new Event('beforeunload', {cancelable: true}))))
 })
 
 test('旧回执不能确认本机写入失败的新输入', async t => {
-  const { page, path, id, append, button, server } = await fixture(t, '甲')
+  const { page, path, id, append, button, server, saved } = await fixture(t, '甲')
   const first = Promise.withResolvers()
-  await page.route('**/api/' + path + '/content', route => first.resolve(route), {times: 1})
+  const url = '**/api/' + path + '/content'
+  const keys = []
+  page.on('request', req => {
+    if (req.method() === 'PUT' && req.url().endsWith('/api/' + path + '/content')) keys.push(req.postDataJSON().key)
+  })
+  await page.route(url, route => first.resolve(route), {times: 1})
   await append('乙')
   const held = await first.promise
   const ack = await held.fetch()
   assert.equal(ack.status(), 200)
-  await failDraftStorage(page, id)
+  // Fail after the put request succeeds but before the transaction commits.
+  await page.evaluate(id => {
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function(value, key) {
+      const request = put.call(this, value, key)
+      if (String(key).includes('/draft/' + id + '/'))
+        request.addEventListener('success', () => this.transaction.abort())
+      return request
+    }
+    const status = document.querySelector('.ws-status')
+    window.falseSave = false
+    const observer = new MutationObserver(() => {
+      if (['已保存到服务器','草稿已存本机'].includes(status.textContent)) window.falseSave = true
+    })
+    observer.observe(status, {subtree:true, childList:true, characterData:true})
+    window.endWatch = () => { observer.disconnect(); return window.falseSave }
+  }, id)
   await append('丙')
   await button('下载草稿').waitFor()
-  await page.route('**/api/' + path + '/content', route => route.abort('failed'))
+  await page.route(url, route => route.abort('failed'), {times:1})
   await held.fulfill({ response: ack })
   await button('重试保存').waitFor()
   await server(['甲乙'], 2)
   assert.equal(await downloadText(page), '甲乙丙')
   assert.match(await page.locator('.ws-status').innerText(), /最新修改尚未保存/)
+  assert.equal(await page.evaluate(() => window.endWatch()), false)
+  const beforeRetry = [
+    ['edit',1,0], ['draft',1,0], ['checkpoint',1,1], ['send',1,1],
+    ['edit',2,0], ['failed-draft',2,0], ['ack',1,1], ['failed-cache',2,1],
+    ['failed-checkpoint',2,2], ['send',2,2], ['failed-send',2,2],
+  ]
+  if (timing) assert.deepEqual(await marks(page), beforeRetry)
+  await button('重试保存').click()
+  await saved()
+  await server(['甲乙丙'], 3)
+  assert(keys.length === 3 && keys[0] && keys[1] && keys[0] !== keys[1] && keys[1] === keys[2])
+  if (timing) assert.deepEqual(await marks(page), [
+    ...beforeRetry, ['failed-checkpoint',2,3], ['send',2,3], ['ack',2,3], ['cache',2,3],
+  ])
+})
+
+test('保存计时默认关闭，诊断监听器抛错时仍能保存', async t => {
+  const { page, append, saved, server } = await fixture(t, '甲')
+  await page.evaluate(() => {
+    window.countMarks = 0
+    window.__thinkflowSaveMark = () => { window.countMarks++; throw Error('listener') }
+  })
+  await append('乙')
+  await saved()
+  await server(['甲乙'], 2)
+  assert.equal(await page.evaluate(() => window.countMarks), timing ? 6 : 0)
+})
+
+if (timing) test('排队的本机事务只确认自己的快照，切页后区分同序号的输入', async t => {
+  const {page, api, id, append, server, saved} = await fixture(t, '甲')
+  const other = await api('pages', 'POST', {title:randomUUID(), doc:doc('乙')})
+  // Hold delivery of completion, with the real transaction already closed.
+  await page.context().setOffline(true)
+  await page.evaluate(id => {
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function(value, key) {
+      if (String(key).includes('/draft/' + id + '/')) {
+        IDBObjectStore.prototype.put = put
+        const tx = this.transaction
+        tx.addEventListener('complete', event => {
+          event.stopImmediatePropagation()
+          window.resumeDraft = () => tx.dispatchEvent(new Event('complete'))
+        }, {once:true})
+      }
+      return put.call(this, value, key)
+    }
+  }, id)
+  await append('一')
+  await page.waitForFunction(() => !!window.resumeDraft)
+  await append('二')
+  await page.evaluate(() => window.resumeDraft())
+  await page.locator('.ws-status').getByText('草稿已存本机', {exact:true}).waitFor()
+  const queued = [['edit',1,0], ['edit',2,0], ['draft',1,0], ['draft',2,0]]
+  assert.deepEqual(await marks(page), queued)
+  await page.context().setOffline(false)
+  await saved()
+  await server(['甲一二'], 2)
+  assert.deepEqual(await marks(page), [
+    ...queued, ['checkpoint',2,1], ['send',2,1], ['ack',2,1], ['cache',2,1],
+  ])
+  const writer = await page.evaluate(() => window.saveEvents.splice(0)[0].writer)
+  await navigate(page, other.id, '乙')
+  await append('三')
+  await saved()
+  await server(['乙三'], 2, other.id)
+  assert.deepEqual(await marks(page), [
+    ['edit',1,0], ['draft',1,0], ['checkpoint',1,1], ['send',1,1], ['ack',1,1], ['cache',1,1],
+  ])
+  assert.notEqual(await page.evaluate(() => window.saveEvents[0].writer), writer)
+})
+
+if (timing) test('诊断仅在验证版本、新页头和实例后确认原请求', async t => {
+  const { page, path, append, button, server, api } = await fixture(t, '甲')
+  const url = '**/api/' + path
+  const keys = []
+  await page.route(url + '/content', route => {
+    keys.push(route.request().postDataJSON().key)
+    return route.fulfill({json:keys.length === 1 ? {version:3} : {version:2, headVersion:3}})
+  })
+  await append('乙')
+  await button('重试保存').waitFor()
+  const head = await api(path)
+  await page.route(url, route => route.fulfill({json:{...head, version:3, instanceId:randomUUID()}}), {times:1})
+  await page.route(url, route => route.fulfill({json:head}), {times:1})
+  await Promise.all([page.waitForResponse(url), button('重试保存').click()])
+  await button('重试保存').waitFor()
+  await button('重试保存').click()
+  await button('重新登录').waitFor()
+  assert(keys.length === 3 && keys[0] && new Set(keys).size === 1)
+  await server(['甲'], 1)
+  assert.deepEqual(await marks(page), [
+    ['edit',1,0], ['draft',1,0], ['checkpoint',1,1], ['send',1,1], ['failed-send',1,1],
+    ['checkpoint',1,2], ['send',1,2], ['failed-send',1,2],
+    ['checkpoint',1,3], ['send',1,3], ['failed-send',1,3],
+  ])
 })
 
 test('后台页退出与删除上级目录前列出未保存内容，取消后可找回', async t => {
@@ -650,6 +803,7 @@ for (const status of [400, 413]) {
     const patch = held.request().postDataJSON()
     assert.ok(patch.patch)
     await append('新增')
+    await page.locator('.ws-status').getByText('正在保存', {exact:true}).waitFor()
     await held.fulfill({status, json:{message:'旧服务拒绝补丁'}})
     await button('重试保存').waitFor()
     assert.equal(fullPuts.length, 0)
@@ -669,12 +823,21 @@ for (const status of [400, 413]) {
     await button('重试保存').waitFor()
     assert.equal(fullPuts[0].key, rejected[0])
     await server(['甲改', '乙'], 2)
+    if (timing) assert.deepEqual(await marks(page), [
+      ['edit',1,0], ['draft',1,0], ['checkpoint',1,1], ['send',1,1], ['edit',2,0], ['draft',2,0],
+      ['failed-send',1,1], ['failed-checkpoint',2,2], ['failed-checkpoint',2,3],
+      ['checkpoint',2,4], ['send',1,4], ['failed-send',1,4],
+    ])
     // Rehydrate both the failed attempt and the newer edit from IndexedDB.
     await page.reload()
     await ready()
     await saved()
     assert.deepEqual(fullPuts[1], fullPuts[0])
     await server(['甲改新增', '乙'], 3)
+    if (timing) assert.deepEqual(await marks(page), [
+      ['checkpoint',2,1], ['send',1,1], ['ack',1,1], ['cache',2,1],
+      ['checkpoint',2,2], ['send',2,2], ['ack',2,2], ['cache',2,2],
+    ])
   })
 }
 
@@ -695,6 +858,10 @@ test('补丁断网后原样重试，遇到 409 保留两版且不转发全文', 
   await button('查看两个版本').waitFor()
   assert.equal(attempts.length, 2)
   assert.deepEqual(attempts[1], attempts[0])
+  if (timing) assert.deepEqual(await marks(page), [
+    ['edit',1,0], ['draft',1,0], ['checkpoint',1,1], ['send',1,1], ['failed-send',1,1],
+    ['checkpoint',1,2], ['send',1,2], ['failed-send',1,2],
+  ])
   assert.equal(await editor.locator('p').first().textContent(), '甲本机')
   await server(['另一窗口', '乙'], 2)
 })

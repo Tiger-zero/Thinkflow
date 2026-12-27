@@ -1,4 +1,5 @@
 import type { Node as EditorNode } from '@tiptap/pm/model'
+import { SaveTiming, saveTimingEnabled } from './saveTiming'
 import { uuid } from './uuid.js'
 import { applyEdit, matchesEdit, paragraphPatch, type BlockEdit } from './editor/changes'
 export { uuid }
@@ -48,13 +49,14 @@ export function rejectedPatch(error: unknown) {
 }
 export async function api<T = any>(
   path: string, method = 'GET', data?: any, signal?: AbortSignal, headers?: Record<string, string>,
+  onSend?: () => void,
 ): Promise<T> {
   // Only a full GET can establish that the page is gone. In particular,
   // /blocks/:id, history, and the private-library filter have other semantics.
   const id = method === 'GET' && /^pages\/([a-f0-9-]{36})$/i.exec(path)?.[1]
   const check = id ? pagePolicy?.start(id.toLowerCase()) : undefined
   const file = data instanceof FormData
-  const response = await fetch('/api/' + path, {
+  const options: RequestInit = {
     method,
     signal,
     cache: 'no-store',
@@ -62,7 +64,10 @@ export async function api<T = any>(
     redirect: check ? 'manual' : 'follow',
     headers: data !== undefined && !file ? { ...headers, 'Content-Type': 'application/json' } : headers,
     body: data === undefined ? undefined : file ? data : JSON.stringify(data),
-  })
+  }
+  // Serialization can dominate a large save. Start the network clock only now.
+  if (saveTimingEnabled) onSend?.()
+  const response = await fetch('/api/' + path, options)
   if (!response.ok) {
     await check?.(response.status)
     throw new HttpError(response.status, (await response.json().catch(() => null)) ?? {})
@@ -259,6 +264,7 @@ export class Writer {
   seq: number
   private localSeq: number
   private confirmedSeq: number
+  private readonly timing = saveTimingEnabled ? new SaveTiming() : undefined
   private storageFailed = false
   get hasUnprotectedEdits() {
     return !this.page.live && this.dirty && this.seq > Math.max(this.localSeq, this.confirmedSeq)
@@ -391,14 +397,16 @@ export class Writer {
       title: this.page.title,
     }
   }
-  private write(entries: [IDBValidKey, any][], fallback?: Draft) {
+  private write(entries: [IDBValidKey, any][], fallback?: Draft, phase: 'draft' | 'checkpoint' | 'cache' = 'draft') {
     // A skipped patch would invalidate subsequent offsets. Repair the entire
     // checkpoint after any failed write, even when later edits were already queued.
     // Capture the queued edit, never the possibly newer seq at completion.
     const seq = this.seq
+    const attempt = phase === 'draft' ? 0 : this.timing?.attempt
     const result = this.writes.then(async () => {
       try {
         await store(this.storageFailed && fallback ? [[this.key, fallback]] : entries)
+        this.timing?.mark(phase, seq, attempt)
         this.localSeq = seq
         if (this.storageFailed) {
           this.storageFailed = false
@@ -406,6 +414,7 @@ export class Writer {
         }
         return true
       } catch {
+        this.timing?.mark('failed', seq, attempt, phase)
         this.storageFailed = true
         this.notify()
         return false
@@ -416,7 +425,7 @@ export class Writer {
   }
   private persistAttempt(request: Pending): Promise<boolean> {
     // Newer keystrokes belong to the recovery draft, never to this request.
-    return this.write([[this.key, { ...this.draft(), pending: request }]])
+    return this.write([[this.key, { ...this.draft(), pending: request }]], undefined, 'checkpoint')
   }
   retryLocal() {
     if (!this.stopped && this.hasUnprotectedEdits) void this.write([[this.key, this.draft()]])
@@ -435,6 +444,7 @@ export class Writer {
     this.dirty = true
     const snapshot = this.draft()
     const seq = this.seq
+    this.timing?.mark('edit', seq)
     this.notify()
     const entries: [IDBValidKey, any][] = []
     // Bound offline replay time. Starting a draft pins its own base in the same
@@ -512,6 +522,7 @@ export class Writer {
       for (;;) {
         // Persist both the recovery snapshot and the exact attempt. A lost
         // acknowledgement must retry the same key, payload and baseline.
+        if (this.timing) this.timing.attempt++
         const persisted = await this.persistAttempt(request)
         if (this.checkpointRequired === request) {
           if (!persisted) {
@@ -525,10 +536,12 @@ export class Writer {
         this.notify()
         const body = request.patch ? { ...request, doc: undefined } : request
         try {
-          result = await api(path + '/content', 'PUT', body)
+          result = await api(path + '/content', 'PUT', body, undefined, undefined,
+            saveTimingEnabled ? () => this.timing?.send(request.seq) : undefined)
           break
         } catch (error) {
           if (!request.patch || !rejectedPatch(error)) throw error
+          this.timing?.finish(false)
           // The full snapshot has a different hash. Journal it with its own
           // key before retrying, keeping any newer keystrokes in this.doc.
           request = this.pending = { ...request, patch: undefined, key: uuid() }
@@ -543,6 +556,7 @@ export class Writer {
       if (headVersion > result.version) {
         latest = this.page.version === headVersion ? this.page : await api<Snapshot>(path)
         if (latest.instanceId !== request.baseInstanceId) {
+          this.timing?.finish(false)
           this.compare(latest)
           return
         }
@@ -554,6 +568,7 @@ export class Writer {
       this.page = latest ?? { ...this.page, doc: request.doc, version: result.version, outline: undefined }
       this.dirty = this.seq !== request.seq
       this.confirmedSeq = request.seq
+      this.timing?.finish(true)
       if (latest && this.dirty) {
         this.compare(latest)
       } else if (latest) {
@@ -566,8 +581,9 @@ export class Writer {
       await this.write([
         [this.user.id + '/page/' + this.page.id, this.page],
         [this.key, this.dirty ? this.draft() : undefined],
-      ])
+      ], undefined, 'cache')
     } catch (e) {
+      this.timing?.finish(false)
       if (e instanceof HttpError && e.status === 409 && e.data.live) {
         this.setLiveShare(true)
       } else if (e instanceof HttpError && e.status === 409 && e.data.doc) {

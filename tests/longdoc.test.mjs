@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { makeTextDoc, quantile, validateRun, dimensions, expandManual, trialDoc, scenarios } from './e2e/longdoc-samples.mjs'
+import { sentDocument, failureRows, finishTrial, saveMetrics, makeTextDoc, quantile, validateRun, dimensions, expandManual, trialDoc, scenarios } from './e2e/longdoc-samples.mjs'
 
 test('seeded text samples straddle the layout threshold with exact, non-empty Han blocks', () => {
   const doc = makeTextDoc({seed:'n1', characters:500000, blocks:5000})
@@ -111,4 +111,74 @@ test('missing heading jumps, line measurements or a failed wrap cannot pass', ()
   for (const bad of [[], threshold.typing.slice(1), [...threshold.typing.slice(1), sample],
     [{...sample, input2RafMs:Infinity}, ...threshold.typing.slice(1)]])
     assert.throws(() => validateRun([{...threshold, typing:bad}], ['text-2000']))
+})
+
+test('save trials run independently of smoke and cover the patch limits, table and chapter move', () => {
+  const save = ['save-200k','save-1','save-64','save-65','save-all','save-table','save-move']
+  assert.deepEqual(scenarios('weekly', undefined, 'save'), save)
+  assert.deepEqual(scenarios('nas', '2', 'save'), [...save, ...save])
+  assert.throws(() => scenarios('weekly', undefined, 'unknown'))
+  assert.throws(() => scenarios('nas', undefined, 'save'))
+})
+
+const trace = {
+  inputAt:5, uiAt:698,
+  events:['edit','draft','checkpoint','send','ack','cache'].map((phase, index) => ({
+    phase, writer:3, seq:4, attempt:index < 2 ? 0 : 1, at:[6,10,657,661,680,697][index],
+  })),
+}
+
+test('save clocks start at native input and actual send, ending at durability, matching ack and observed UI', () => {
+  const metrics = saveMetrics(trace)
+  assert.deepEqual(metrics, {inputToLocalMs:5, sendToAckMs:19, inputToAckMs:675, ackToUiMs:18})
+  const save = {scene:'save-200k', run:1, trial:1, characters:200000, blocks:431, images:30, drafts:0,
+    status:'ok', action:'beforeinput', request:'patch', bytes:540, changed:1, puts:1, version:2, ...trace, ...metrics}
+  validateRun([save], ['save-200k'])
+  for (const bad of [{changed:0},{request:'full'},{action:'click'},{puts:2},{bytes:0},{version:3},{sendToAckMs:22},
+    {inputAt:NaN},{uiAt:679},{uiAt:null},{events:trace.events.slice(0,5)}]) {
+    assert.throws(() => validateRun([{...save, ...bad}], ['save-200k']))
+  }
+})
+
+test('old ack on the latest edit, failed phases and invalid timestamps cannot become successful measurements', () => {
+  saveMetrics(trace)
+  for (const [index, change] of [[4,{seq:5}], [4,{at:660}], [4,{attempt:2}], [4,{writer:2}], [0,{attempt:1}],
+    [1,{at:Infinity}], [3,{attempt:0}], [3,{seq:1}], [5,{failedPhase:'cache'}], [5,{extra:'unexpected'}]]) {
+    const bad = structuredClone(trace)
+    Object.assign(bad.events[index], change)
+    assert.throws(() => saveMetrics(bad))
+  }
+  for (const index of [1,2,3,5]) {
+    const bad = structuredClone(trace)
+    const event = bad.events[index]
+    event.failedPhase = event.phase
+    event.phase = 'failed'
+    assert.throws(() => saveMetrics(bad))
+  }
+})
+
+test('artifacts mark invalid metrics as failed and count a top-level failure even without any trials', () => {
+  const invalid = finishTrial({...row, status:'failed', input2RafMs:Infinity})
+  assert.equal(invalid.status, 'failed')
+  assert.equal(invalid.reason, 'validation')
+  assert.equal(finishTrial({...row, status:'failed'}).status, 'ok')
+  assert.deepEqual(failureRows([], 'login'), [{status:'failed',reason:'login'}])
+  assert.deepEqual(failureRows([row], 'browser'), [row, {status:'failed',reason:'browser'}])
+  assert.deepEqual(failureRows([invalid], 'validation'), [invalid])
+})
+
+test('wire patch is a proper subset with the original paragraphs at distinct original indices', () => {
+  const base = makeTextDoc({seed:'wire', characters:670, blocks:67})
+  const edit = index => ({index, block:{...base.content[index], content:[{type:'text', text:'改'}]}})
+  const patch = (...paragraphs) => ({patch:{paragraphs}})
+  const updated = structuredClone(base)
+  updated.content[2] = edit(2).block
+  assert.deepEqual(sentDocument(base, patch(edit(2))), updated)
+  assert.deepEqual(sentDocument(base, {doc:updated}), updated)
+  for (const invalid of [patch(), patch({...edit(2), index:1}), patch(edit(1), edit(1)),
+    patch({index:1, block:{...edit(1).block,type:'heading'}}), {...patch(edit(0)), doc:updated},
+    patch(...Array.from({length:65}, (_,i) => edit(i))), {}]) {
+    assert.throws(() => sentDocument(base, invalid))
+  }
+  assert.throws(() => sentDocument({...base, content:base.content.slice(0,2)}, patch(edit(0), edit(1))))
 })
