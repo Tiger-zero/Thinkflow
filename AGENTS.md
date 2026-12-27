@@ -13,7 +13,7 @@ Thinkflow 是面向中文长文写作和 NAS 私有部署的工作区。先读�
 | 多人编辑、光标、重连、分享失权 | `thinkflow-collaboration` | 沿 `web/liveProvider.ts`、`server/live.go`、`collaboration/` 和 `server/live_state.go` 排查，涉及历史恢复时联用数据完整性技能 |
 | Go API、权限、测试、迁移与中文检索 | [仓库版 `golang-testing`](.agents/skills/golang-testing/SKILL.md)、`supabase-postgres-best-practices` | 沿用 net/http、pgx 和自托管 PostgreSQL，核对 `migrations/`、短词与三字检索的结果和执行计划 |
 | 界面设计、审查和浏览器复现 | 设计选 `impeccable`、`frontend-design` 或 `ui-ux-pro-max`，审查用 `web-design-guidelines`，复现用 `playwright-cli` | 保持工作区现有视觉语言，检查键盘、焦点、窄屏与长标题。自动化回归沿用 `playwright-core` 和 `tests/e2e/*.mjs` |
-| NAS 部署、镜像构建、流水线耗时 | 按问题选 `docker-compose-patterns`、`docker-build-strategies` 或 `github-actions-efficiency` | 对照 `compose.yaml`、相关 Dockerfile、`.github/workflows/` 和 `scripts/ci_plan.py` |
+| NAS 部署、镜像构建、流水线耗时 | 按问题选用工具箱中的 `docker-compose-patterns`、`docker-build-strategies` 或 `github-actions-efficiency` | 对照 `compose.yaml`、相关 Dockerfile、`.github/workflows/` 和 `scripts/ci_plan.py` |
 
 ## 必须保护的行为
 
