@@ -103,7 +103,7 @@ func listBackupAssets(ctx context.Context, db DBTX) ([]backupAsset, error) {
 
 // The manifest and database dump have to observe exactly the same committed
 // assets. Only rename the staging directory after all files are durable.
-func (a *App) createBackup(ctx context.Context, conn *pgx.Conn, id, instance string, auto bool) (string, error) {
+func (a *App) createBackup(ctx context.Context, conn *pgx.Conn, id, instance string, auto bool, profile *backupProfile) (string, error) {
 	if !backupIDPattern.MatchString(id) {
 		return "", errInvalidBackupID
 	}
@@ -128,12 +128,14 @@ func (a *App) createBackup(ctx context.Context, conn *pgx.Conn, id, instance str
 	if err = tx.QueryRow(ctx, "SELECT pg_export_snapshot()").Scan(&snapshot); err != nil {
 		return "", err
 	}
+	profile.mark("snapshot")
 	archive := filepath.Join(dir, "database.dump")
 	if err = a.pgTool(ctx, "pg_dump", "--format=custom", "--no-owner", "--no-acl",
 		// The restore host may be built without the source's TOAST codec.
 		"--no-toast-compression", "--exclude-table-data=public.auth_sessions", "--snapshot", snapshot, "--file", archive); err != nil {
 		return "", err
 	}
+	profile.mark("dump")
 	assets, err := listBackupAssets(ctx, tx)
 	if err != nil {
 		return "", err
@@ -142,7 +144,8 @@ func (a *App) createBackup(ctx context.Context, conn *pgx.Conn, id, instance str
 		return "", err
 	}
 
-	if err = copyBackupAssets(ctx, assets, s.assets, filepath.Join(dir, "assets")); err != nil {
+	profile.mark("assetList")
+	if err = copyBackupAssets(ctx, assets, s.assets, filepath.Join(dir, "assets"), profile, profile.syncDir); err != nil {
 		return "", err
 	}
 	// pg_dump fsyncs the archive by default; our own files are synced by writeBackupFile.
@@ -150,17 +153,21 @@ func (a *App) createBackup(ctx context.Context, conn *pgx.Conn, id, instance str
 	if err != nil {
 		return "", err
 	}
+	profile.mark("digest")
 	hash, err := writeManifest(dir, backupManifest{
 		Format: backupFormat, PostgresVersion: postgresVersion, ID: id, InstanceID: instance, Automatic: auto,
 		CreatedAt: time.Now().UTC(), DatabaseHash: databaseHash, Assets: assets,
-	})
+	}, profile)
 	if err != nil {
 		return "", err
 	}
+	profile.mark("manifest")
 	if err = os.Rename(dir, filepath.Join(s.root, id)); err != nil {
 		return "", err
 	}
-	return hash, syncDir(s.root)
+	err = profile.syncDir(s.root)
+	profile.mark("publish")
+	return hash, err
 }
 
 func backupDBEmpty(ctx context.Context, conn *pgx.Conn) (bool, error) {
@@ -211,7 +218,7 @@ func (a *App) restoreBackup(ctx context.Context, conn *pgx.Conn, id string) erro
 		return err
 	}
 	defer os.RemoveAll(dir)
-	if err = copyBackupAssets(ctx, pkg.manifest.Assets, filepath.Join(pkg.dir, "assets"), dir); err != nil {
+	if err = copyBackupAssets(ctx, pkg.manifest.Assets, filepath.Join(pkg.dir, "assets"), dir, nil, syncDir); err != nil {
 		return err
 	}
 	dirs, err := os.ReadDir(dir)

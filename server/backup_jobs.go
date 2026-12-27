@@ -81,7 +81,7 @@ func (s backupStore) expireOld(ctx context.Context, conn *pgx.Conn, instance, la
 	return nil
 }
 
-func (a *App) performBackup(ctx context.Context, automatic bool, admin string) (string, error) {
+func (a *App) performBackup(ctx context.Context, automatic bool, admin string, profile *backupProfile) (string, error) {
 	s := a.backupStorage()
 	var completed string
 	err := a.backupSession(ctx, false, func(conn *pgx.Conn) error {
@@ -92,9 +92,12 @@ func (a *App) performBackup(ctx context.Context, automatic bool, admin string) (
 		// Keep the backup session lock through reconciliation, readback,
 		// journal updates and expiry. Only the snapshot and publication
 		// require exclusive access to live database and attachment writes.
+		profile.mark("prepare")
 		if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock(792614)"); err != nil {
 			return err
 		}
+
+		locked := profile.mark("maintenanceWait")
 
 		// Claim the day and persist the pending run in a single statement.
 		// Failure to insert the journal entry also rolls back the date claim.
@@ -125,12 +128,17 @@ func (a *App) performBackup(ctx context.Context, automatic bool, admin string) (
 			return err
 		}
 
-		hash, err := a.createBackup(ctx, conn, id, instance, automatic)
+		profile.mark("register")
+		hash, err := a.createBackup(ctx, conn, id, instance, automatic, profile)
 		if err == nil {
 			// The published directory is self-contained and immutable.
 			// Closing the dedicated session also unlocks on every error path.
 			if _, err = conn.Exec(ctx, "SELECT pg_advisory_unlock(792614)"); err != nil {
 				return err // publication may have succeeded; reconcile next time
+			}
+			if profile != nil {
+				unlocked := profile.mark("unlock")
+				profile.MS["maintenanceHeld"] = float64(unlocked.Sub(locked)) / float64(time.Millisecond)
 			}
 		}
 		if err == nil && automatic {
@@ -158,7 +166,7 @@ func (a *App) runDueBackup(ctx context.Context) (string, error) {
 	if err != nil || !due {
 		return "", err
 	}
-	id, err := a.performBackup(ctx, true, "")
+	id, err := a.performBackup(ctx, true, "", nil)
 	if errors.Is(err, errBackupBusy) {
 		return "", nil
 	}
@@ -186,7 +194,7 @@ func (a *App) backupCommand(ctx context.Context, args []string) error {
 		var id string
 		var err error
 		if args[0] == "backup" {
-			id, err = a.performBackup(ctx, false, "")
+			id, err = a.performBackup(ctx, false, "", nil)
 		} else {
 			id, err = a.runDueBackup(ctx)
 		}

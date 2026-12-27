@@ -39,7 +39,7 @@ func TestBackupIntegrityAndExpiry(t *testing.T) {
 	dump := filepath.Join(dir, "database.dump")
 	check(os.WriteFile(dump, data, 0600))
 	m := backupManifest{Format: backupFormat, PostgresVersion: postgresVersion, ID: id, CreatedAt: time.Now().UTC(), InstanceID: instance, Automatic: true, DatabaseHash: sha, Assets: []backupAsset{blob}}
-	hash, err := writeManifest(dir, m)
+	hash, err := writeManifest(dir, m, nil)
 	check(err)
 	// Even a self-consistent checksum cannot make an incompatible dump safe.
 	manifestFile, sumFile := filepath.Join(dir, "manifest.json"), filepath.Join(dir, "manifest.sha256")
@@ -361,7 +361,7 @@ func TestBackupInterruptedRestoreBlocksStartup(t *testing.T) {
        BEGIN RAISE EXCEPTION '模拟会话清理失败'; END $$;
        CREATE TRIGGER reject_cleanup BEFORE TRUNCATE ON auth_sessions
        FOR EACH STATEMENT EXECUTE FUNCTION reject_cleanup()`)
-	id, err := a.performBackup(ctx, false, "")
+	id, err := a.performBackup(ctx, false, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +425,7 @@ func TestBackupPostPublicationWrites(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = a.performBackup(ctx, false, ""); !errors.Is(err, errBackupBusy) {
+	if _, err = a.performBackup(ctx, false, "", nil); !errors.Is(err, errBackupBusy) {
 		t.Fatal("concurrent backup", err)
 	}
 	if err = a.backupCommand(ctx, []string{"restore", "missing"}); !errors.Is(err, errBackupBusy) {

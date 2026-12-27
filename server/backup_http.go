@@ -133,14 +133,24 @@ func (a *App) setBackupPolicy(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (a *App) postBackup(w http.ResponseWriter, r *http.Request) error {
-	id, err := a.performBackup(r.Context(), false, ownerID(r))
+	var profile *backupProfile
+	if r.Header.Get("X-Thinkflow-Profile") == "1" {
+		profile = newBackupProfile()
+	}
+	id, err := a.performBackup(r.Context(), false, ownerID(r), profile)
 	if errors.Is(err, errBackupBusy) {
 		return fail(409, err.Error())
 	}
 	if err != nil {
 		return err
 	}
-	return respond(w, 200, M{"id": id})
+	receipt := M{"id": id}
+	if profile != nil {
+		profile.mark("finish")
+		profile.MS["total"] = float64(profile.last.Sub(profile.start)) / float64(time.Millisecond)
+		receipt["profile"] = profile
+	}
+	return respond(w, 200, receipt)
 }
 
 func (a *App) verifyBackup(w http.ResponseWriter, r *http.Request) error {
