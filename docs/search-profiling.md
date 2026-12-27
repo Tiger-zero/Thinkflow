@@ -19,12 +19,12 @@ THINKFLOW_SEARCH_RUNS=100 node scripts/profile-search.mjs > samples.json
 | --- | --- |
 | `debounceMs` | 应用配置的防抖时间，一至二字 240，三字 160 |
 | `inputToRequestMs` | 可信输入事件至实际请求开始，含防抖和调度 |
-| `requestMs` | Resource Timing 的请求开始至响应结束，包含网络与服务器处理 |
+| `requestMs` | Resource Timing 的 `startTime` 至 `responseEnd`，包含浏览器调度、连接、网络与服务器处理 |
 | `responseToDomMs` | 响应结束至结果可选或显示空状态 |
 | `domToFrameMs` | 结果就绪至下一次动画帧回调，不能代表屏幕实际呈现 |
 | `inputToReadyMs`、`inputToFrameMs` | 从输入开始到上述两个时点，均已包含请求 |
 
-脚本核验当前词只有一条请求、结果数量、选中项、焦点及时间顺序。无命中要看到明确的空状态。结尾另测无日期筛选的本地标题检索，必须列出所有标题且不发出全文请求。异常时退出码非零，不输出部分样本。单独运行 `node tests/e2e/reading.mjs`，在另一个可写测试实例核验乱序、失败、离线第 101 条、回车定位及浏览器返回。
+脚本核验当前词只有一条请求、结果数量、选中项、焦点及时间顺序。无命中要看到明确的空状态。结尾另测无日期筛选的本地标题检索，必须列出所有标题且不发出全文请求。异常时退出码非零，报告失败阶段和 `timeout` 或 `error`，不输出部分样本。单独运行 `node tests/e2e/reading.mjs`，在另一个可写测试实例核验乱序、失败、离线第 101 条、回车定位及浏览器返回。
 
 ## 评判
 

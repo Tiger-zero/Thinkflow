@@ -10,12 +10,6 @@ assert(process.env.THINKFLOW_PROFILE_DISPOSABLE === '1' && baseURL && username &
 const keys = Number(process.env.THINKFLOW_PROFILE_KEYS ?? 12)
 assert(Number.isSafeInteger(keys) && keys >= 2 && keys <= 500)
 const count = 5000, offset = count / 2, seed = '云端笔记与长文编辑器', chars = '甲乙丙'
-const db = connectionString && new Client({connectionString})
-const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH})
-const pages = await Promise.all(Array.from(chars, () => browser.newPage({
-  baseURL, viewport:{width:1440,height:950}, serviceWorkers:'block', locale:'zh-CN',
-})))
-const [owner, guest, peer] = pages
 const saved = page => page.locator('.live-bar[data-saved=true]').waitFor()
 const online = group => Promise.all(group.map(page =>
   page.locator('.live-bar').getByText(group.length + ' 人在线').waitFor()))
@@ -48,7 +42,12 @@ function sockets() {
         const roomLength = uint()
         i += roomLength
         const type = uint()
-        if (type === 0 && uint() === 2) window.updates++
+        // Order checkpoint notices against inbound Yjs updates and successful
+        // SyncStatus messages on this socket, independent of other tabs' UI.
+        const update = type === 0 && uint() === 2
+        if (update) window.updates++
+        if (update || (type === 8 && uint() === 1))
+          window.lastCommit = performance.timeOrigin + performance.now()
         if (type !== 5) return
         const length = uint()
         const message = JSON.parse(new TextDecoder().decode(data.subarray(i, i + length)))
@@ -85,8 +84,15 @@ function observe(host, {offset, seed, chars, writer}) {
 }
 
 let stage = 'setup'
+let db, browser
 try {
+  db = connectionString && new Client({connectionString})
   if (db) await db.connect()
+  browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH})
+  const pages = await Promise.all(Array.from(chars, () => browser.newPage({
+    baseURL, viewport:{width:1440,height:950}, serviceWorkers:'block', locale:'zh-CN',
+  })))
+  const [owner, guest, peer] = pages
   await json(owner.request.post('/api/login', {data:{username,password}}))
   const content = Array.from({length:count}, () => ({type:'paragraph',content:[{type:'text',text:seed}]}))
   const {id} = await json(owner.request.post('/api/pages', {data:{title:'三端计时',doc:{type:'doc',content}}}))
@@ -175,9 +181,10 @@ try {
   stage = 'stop'
   metrics.stop = burst.map((p,i) => ({...sample(burst,i,lengths[i]-1), ack:p.ack-p.start.at(-1)}))
   const last = Math.max(...burst.map(p => p.start.at(-1)))
-  const ack = Math.max(...burst.map(p => p.ack))
-  await owner.waitForFunction(ack => window.checkpoints.some(t => t >= ack), ack)
-  metrics.archive = await owner.evaluate(({ack,last}) => window.checkpoints.find(t => t >= ack)-last,{ack,last})
+  const commit = await owner.evaluate(() => window.lastCommit)
+  assert(commit >= last)
+  await owner.waitForFunction(commit => window.checkpoints.some(t => t >= commit), commit)
+  metrics.archive = await owner.evaluate(({commit,last}) => window.checkpoints.find(t => t >= commit)-last,{commit,last})
   await mark()
 
   stage = 'resume'
@@ -245,6 +252,9 @@ try {
   console.error(JSON.stringify({stage, failed:1, timeout:error.name === 'TimeoutError', line:Number(error.stack?.match(/profile-live-three\.mjs:(\d+)/)?.[1])}))
   process.exitCode = 1
 } finally {
-  await browser.close()
-  if (db) await db.end()
+  const cleanup = await Promise.allSettled([browser?.close(),db?.end()])
+  if (cleanup.some(r => r.status === 'rejected')) {
+    console.error(JSON.stringify({stage:'cleanup',failed:1}))
+    process.exitCode = 1
+  }
 }

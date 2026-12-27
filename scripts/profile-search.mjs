@@ -97,6 +97,8 @@ async function measure(page,cases,runs,blocks) {
   const titles = blocks / 200
   await page.getByText('已显示 '+titles+' 条结果',{exact:true}).waitFor()
   assert.equal(await page.locator('#ws-search-results [role=option]').count(),titles)
+  // A local result can render before an accidental debounced request.
+  await page.waitForTimeout(searchDelay('字') + 100)
   assert.equal(searches,0)
   return {blocks,runs,titles,samples}
 }
@@ -149,9 +151,9 @@ async function run() {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     console.log(JSON.stringify(await run()))
-  } catch {
+  } catch (error) {
     // Playwright errors may include private test data or the request URL.
-    console.error('Search profile failed',stage)
+    console.error('Search profile failed',stage,error.name === 'TimeoutError' ? 'timeout' : 'error')
     process.exitCode = 1
   }
 }
