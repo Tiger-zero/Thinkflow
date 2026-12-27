@@ -283,15 +283,17 @@ func (a *App) restoreBackup(ctx context.Context, conn *pgx.Conn, id string) erro
 		if err = applyMigrations(ctx, tx); err != nil {
 			return err
 		}
-		// A current backup already records this migration, but pg_dump
+		// A current backup already records these migrations, but pg_dump
 		// intentionally omits host-specific compression settings. Reapply
-		// the idempotent policy against the target's available codecs.
-		compression, err := migrations.SQL.ReadFile("016_history_compression.sql")
-		if err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, string(compression)); err != nil {
-			return err
+		// the idempotent policies against the target's available codecs.
+		for _, name := range []string{"016_history_compression.sql", "017_live_compression.sql"} {
+			compression, err := migrations.SQL.ReadFile(name)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, string(compression)); err != nil {
+				return err
+			}
 		}
 		if err = a.recoverLive(ctx, tx); err != nil {
 			return err

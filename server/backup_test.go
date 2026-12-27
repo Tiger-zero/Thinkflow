@@ -462,8 +462,11 @@ func TestBackupPostPublicationWrites(t *testing.T) {
 	}
 	var original, compressed bool
 	err = target.db.QueryRow(ctx, `SELECT (SELECT username FROM users)='owner',
-	    (SELECT attcompression='l' FROM pg_attribute WHERE attrelid='page_versions'::regclass AND attname='doc')
-	    = (SELECT 'lz4'=ANY(enumvals) FROM pg_settings WHERE name='default_toast_compression')`).Scan(&original, &compressed)
+	    (SELECT count(*)=3 AND bool_and((attcompression='l')=('lz4'=ANY(enumvals)))
+	     FROM pg_attribute CROSS JOIN pg_settings
+	     WHERE name='default_toast_compression' AND (
+	        (attrelid='page_versions'::regclass AND attname='doc') OR
+	        (attrelid='live_documents'::regclass AND attname IN ('state','pending'))))`).Scan(&original, &compressed)
 	if err != nil || !original || !compressed {
 		t.Fatal("restore changed snapshot or compression policy", err)
 	}
