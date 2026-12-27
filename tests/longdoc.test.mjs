@@ -158,7 +158,10 @@ test('old ack on the latest edit, failed phases and invalid timestamps cannot be
 })
 
 test('artifacts mark invalid metrics as failed and count a top-level failure even without any trials', () => {
-  const invalid = finishTrial({...row, status:'failed', input2RafMs:Infinity})
+  const invalid = finishTrial({...row, run:2, trial:7, status:'failed', input2RafMs:Infinity})
+  assert.equal(invalid.scene, 'cold')
+  assert.equal(invalid.run, 2)
+  assert.equal(invalid.trial, 7)
   assert.equal(invalid.status, 'failed')
   assert.equal(invalid.reason, 'validation')
   assert.equal(finishTrial({...row, status:'failed'}).status, 'ok')

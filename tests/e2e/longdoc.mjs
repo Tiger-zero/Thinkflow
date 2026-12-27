@@ -20,8 +20,6 @@ import {
 } from './longdoc-samples.mjs'
 
 const {E2E_ORIGIN:baseURL, E2E_USER:username, E2E_PASSWORD:password, LONGDOC_PROFILE:profile = 'smoke'} = process.env
-const output = process.env.E2E_OUTPUT || await mkdtemp(join(tmpdir(), 'thinkflow-longdoc-'))
-await mkdir(output, {recursive:true})
 const seed = 'longdoc-v1'
 let rows = []
 let stage = 'configuration'
@@ -601,23 +599,32 @@ async function main() {
     }
     stage = 'validation'
     validateRun(rows, scenes)
-    console.log('PASS longdoc', profile, new Set(scenes).size, 'scenes', rows.length, 'trials')
+    stage = 'cleanup'
+    return new Set(scenes).size
   } finally {
-    await browser?.close()
-    await api.dispose()
+    await Promise.all([browser?.close(), api.dispose()])
   }
 }
 
 // Only emit allow-listed phase names. Playwright errors can contain the
-// page URL, credentials, content or serialized IndexedDB data.
+// page URL, credentials, content or serialized IndexedDB data. Filesystem
+// errors may expose the output path.
 try {
-  await main()
+  const output = process.env.E2E_OUTPUT || await mkdtemp(join(tmpdir(), 'thinkflow-longdoc-'))
+  await mkdir(output, {recursive:true})
+  let sceneCount
+  try {
+    sceneCount = await main()
+  } catch {
+    process.exitCode = 1
+    rows = failureRows(rows, stage)
+    const failures = rows.filter(r => r.status === 'failed')
+    const reasons = new Set(failures.map(row => row.scene ? row.scene + '/' + row.reason : row.reason))
+    console.error('FAIL longdoc', stage, failures.length, 'failed trials', ...reasons)
+  }
+  await writeFile(join(output, 'longdoc.json'), JSON.stringify(rows, null, 2) + '\n')
+  if (sceneCount) console.log('PASS longdoc', profile, sceneCount, 'scenes', rows.length, 'trials')
 } catch {
   process.exitCode = 1
-  rows = failureRows(rows, stage)
-  const failures = rows.filter(r => r.status === 'failed')
-  const reasons = new Set(failures.map(row => row.scene ? row.scene + '/' + row.reason : row.reason))
-  console.error('FAIL longdoc', stage, failures.length, 'failed trials', ...reasons)
-} finally {
-  await writeFile(join(output, 'longdoc.json'), JSON.stringify(rows, null, 2) + '\n')
+  console.error('FAIL longdoc artifact')
 }
