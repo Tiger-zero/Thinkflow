@@ -5,7 +5,7 @@ COPY --chmod=0644 package.json package-lock.json ./
 RUN --mount=type=secret,id=npm_ca \
     if [ -r /run/secrets/npm_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/npm_ca; fi && \
     npm ci --omit=dev --ignore-scripts --no-audit --no-fund && npm cache clean --force
-COPY --chmod=0644 document.mjs server.mjs ./
+COPY --chmod=0644 document.mjs seed-frame.mjs server.mjs ./
 USER node
 EXPOSE 1234
 HEALTHCHECK --interval=10s --timeout=4s --start-period=5s --retries=3 \

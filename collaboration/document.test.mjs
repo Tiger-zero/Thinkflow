@@ -285,3 +285,69 @@ test('fifth full draft replaces only the oldest, discard releases all survivors'
   assert.deepEqual(destroyed, [0,1,2,3,4])
   if (global.gc) t.diagnostic('rooms retired, post-GC heap delta=' + (sample() - start) + ' B')
 })
+
+test('plain updates reuse only intact seed structs and persist byte-exact V1 snapshots', () => {
+  let state = paragraphs(500)
+  const draft = new Y.Doc()
+  try {
+    const commit = edit => {
+      const payload = update(edit, state)
+      const next = prepareUpdate(state, payload, draft, true)
+      const expected = prepareUpdate(state, payload)
+      assert.deepEqual(next.state, expected.state)
+      assert.deepEqual(next.fullDoc?.() ?? next.doc, expected.doc)
+      assert.equal(prepareUpdate(next.state, payload), null)
+      state = next.state
+    }
+    const append = root => {
+      const text = root.get(170).get(0)
+      text.insert(text.length, '甲🌱')
+    }
+    commit(append)
+    const first = draft.store.clients.get(1)[0]
+    const write = first.write
+    let writes = 0
+    first.write = function (...args) { writes++; return write.apply(this, args) }
+    commit(append)
+    commit(root => root.get(320).get(0).insert(0, '中'))
+    assert.equal(writes, 0)
+    // Splitting an original text changes the encoded seed even if its
+    // state-vector clock did not change. A delete adds a delete set.
+    commit(root => root.get(200).get(0).insert(2, '乙'))
+    assert.ok(writes > 0)
+    writes = 0
+    commit(root => root.get(170).get(0).delete(0, 1))
+    assert.ok(writes > 0)
+    commit(append)
+  } finally { draft.destroy() }
+})
+
+test('a split and merged surrogate pair cannot reuse stale state or another paragraph', () => {
+  for (const index of [0, 1]) {
+    const base = initialState({doc: {type: 'doc', content: Array.from({length:256}, () =>
+      block('paragraph', {}, [text('甲🌱乙')]))}})
+    const replica = new Y.Doc(), draft = new Y.Doc()
+    try {
+      Y.applyUpdate(replica, base)
+      const root = replica.getXmlFragment('default')
+      const target = root.get(0).get(0)
+      let payload
+      replica.on('update', u => { payload = u })
+      target.insert(target.length, '初')
+      const first = prepareUpdate(base, payload, draft, true)
+      replica.transact(tr => {
+        // A zero-width delete can cause Yjs to split a surrogate pair
+        // and then merge both halves back into the very same Item.
+        const clock = root.get(index).get(0)._start.id.clock + 2
+        tr.deleteSet.clients.set(1, [{clock, len: 0}])
+        target.insert(target.length, '尾')
+      })
+      const warm = prepareUpdate(first.state, payload, draft, true)
+      const cold = prepareUpdate(first.state, payload)
+      assert.equal(cold.doc.content[index].content[0].text.slice(0, 4), '甲��乙')
+      assert.deepEqual(warm.fullDoc?.() ?? warm.doc, cold.doc)
+      assert.equal(warm.state.length, cold.state.length)
+      assert.deepEqual(warm.state, cold.state)
+    } finally { draft.destroy(); replica.destroy() }
+  }
+})
