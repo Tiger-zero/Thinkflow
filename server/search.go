@@ -120,26 +120,27 @@ func searchQuery(term string, scoped, dated bool, kind string) (string, string) 
 			blockFilter = " AND b.type IN ('paragraph','heading','codeBlock')"
 		}
 
-		// All titles outrank all blocks. After those, blocks on the first
-		// ordered pages outrank every remaining block and every OCR match.
-		// Probe by (page_id,ordinal) with the unescaped literal, so a generic
-		// plan cannot repeat a global trigram search for each page.
-		prefix += `, first_pages AS MATERIALIZED (
-        SELECT * FROM visible ORDER BY ` + pageOrder + ` LIMIT 4
+		// Limit before matching. Merging at most four 512-block pages
+		// and taking the first 512 in result order gives a true prefix:
+		// no later page can displace the unseen tail of an earlier one.
+		prefix += `, probe AS MATERIALIZED (
+        SELECT p.id,b.id AS block_id,p.title,b.body,b.type,b.ordinal,p.updated_at
+        FROM (SELECT * FROM visible ORDER BY ` + pageOrder + ` LIMIT 4) p
+        CROSS JOIN LATERAL (
+            SELECT id,body,type,ordinal FROM blocks WHERE page_id=p.id
+            ORDER BY ordinal LIMIT 512
+        ) b
+        ORDER BY ` + pageOrder + `,ordinal LIMIT 512
     ), initial AS MATERIALIZED (
         ` + hits + `
         UNION ALL
-        SELECT p.id,b.id,p.title,b.body,1,b.ordinal,p.updated_at
-        FROM first_pages p CROSS JOIN LATERAL (
-            SELECT b.id,b.body,b.ordinal FROM blocks b
-            WHERE b.page_id=p.id AND ` + literal("b.body", "$3::text") + blockFilter + `
-            ORDER BY b.ordinal LIMIT 100
-        ) b
+        SELECT id,block_id,title,body,1,ordinal,updated_at
+        FROM probe b WHERE ` + literal("b.body", "$3::text") + blockFilter + `
         ORDER BY ` + order + ` LIMIT 100
     )`
-		// Keep the global top 100 independent of the probe so sparse queries
-		// can use GIN or parallel scans. Only read it if the probe fell short.
-		// Overlapping blocks already occupy slots in initial. OCR never does.
+		// A full prefix outranks all remaining blocks and OCR. Otherwise
+		// retain only its title hits and take blocks from the global query,
+		// including hits beyond the cutoff on a partially probed page.
 		rest := `SELECT p.id,b.id AS block_id,p.title,b.body,1 AS priority,b.ordinal,p.updated_at
         FROM blocks b JOIN visible p ON b.page_id=p.id
         WHERE ` + predicate("b.body") + blockFilter
@@ -155,10 +156,10 @@ func searchQuery(term string, scoped, dated bool, kind string) (string, string) 
         ORDER BY ` + order + ` LIMIT 100
     )`
 		hits = `SELECT * FROM initial
+        WHERE priority=0 OR (SELECT count(*) FROM initial)=100
         UNION ALL
         SELECT * FROM global_hits
-        WHERE (SELECT count(*) FROM initial)<100
-          AND (priority=2 OR id NOT IN (SELECT id FROM first_pages))`
+        WHERE (SELECT count(*) FROM initial)<100`
 	}
 	// Compute excerpts only for the final, ordered result.
 	return prefix + `
