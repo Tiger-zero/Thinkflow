@@ -63,6 +63,22 @@ func (room liveRoom) snapshot(ctx context.Context, tx pgx.Tx, result M, stateOnl
 	return nil
 }
 
+// applyParagraph has already checked the snapshot, ordinal and ID under
+// the page lock. A plain text replacement cannot change tasks or links.
+// Fall back to normal reconciliation if the derived row needs repair.
+func (room liveRoom) indexCommit(ctx context.Context, tx pgx.Tx, doc document, p *liveParagraph) error {
+	if p != nil {
+		tag, err := tx.Exec(ctx, `UPDATE blocks SET body=$3
+			WHERE page_id=$1 AND id=$2 AND ordinal=$4 AND type='paragraph'
+			AND linked_pages='{}' AND NOT task_done AND task_state='' AND task_date='' AND image_asset IS NULL
+			AND body IS DISTINCT FROM $3`, room.page, p.ID, p.Text, *p.Index+1)
+		if err != nil || tag.RowsAffected() == 1 {
+			return err
+		}
+	}
+	return indexDocument(ctx, tx, room.page, room.owner, doc)
+}
+
 func (room *liveRoom) commit(ctx context.Context, tx pgx.Tx, b liveRequest, guest bool) error {
 	if b.checked == nil {
 		if err := b.inspect(guest); err != nil {
@@ -82,7 +98,7 @@ func (room *liveRoom) commit(ctx context.Context, tx pgx.Tx, b liveRequest, gues
 		room.indexed = doc.blocks
 	}
 	b.timing.mark("validate")
-	if err := indexDocument(ctx, tx, room.page, room.owner, doc); err != nil {
+	if err := room.indexCommit(ctx, tx, doc, b.paragraph); err != nil {
 		return err
 	}
 	b.timing.mark("index")

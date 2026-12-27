@@ -135,11 +135,30 @@ func TestLiveBinaryCommitAndCheckpoint(t *testing.T) {
 	send(patch(reader, 1, 0, "空\x00字符"), false, false, 400)
 	verify(1, false, "甲", "乙")
 
+	// An eligible text edit must not run the general block reconciliation
+	// or sweep reminders. Statement triggers also catch zero-row operations.
+	sql := func(query string, args ...any) {
+		t.Helper()
+		if _, err := a.db.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sql(`CREATE FUNCTION reject_sweep() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'unexpected full index operation'; END $$;
+		CREATE TRIGGER extra_block_work BEFORE INSERT OR UPDATE OF ordinal ON blocks
+		FOR EACH STATEMENT EXECUTE FUNCTION reject_sweep();
+		CREATE TRIGGER extra_reminder_work BEFORE DELETE ON task_reminders
+		FOR EACH STATEMENT EXECUTE FUNCTION reject_sweep()`)
 	previous := a.live.previousIndex(writer.Room, 1)
 	state[2]++
 	if result := send(patch(reader, 1, 1, "乙🌱"), false, false, 200); result["seq"] != float64(2) {
 		t.Fatal(result)
 	}
+	sql(`DROP FUNCTION reject_sweep() CASCADE`)
+	verify(2, true, "甲", "乙🌱")
+
+	// If the derived row disappeared, reconcile the checked change as before.
+	sql("DELETE FROM blocks WHERE page_id=$1 AND id=$2", id, ids[0])
 	state[2]++
 	if result := send(patch(writer, 2, 0, "甲<>&"), true, false, 200); result["seq"] != float64(3) {
 		t.Fatal(result)
