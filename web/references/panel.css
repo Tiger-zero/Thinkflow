@@ -1,0 +1,55 @@
+.ref-panel {
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--ws-line);
+  padding: 0 18px 12px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.ref-line { display: flex; align-items: center; gap: 8px; justify-content: space-between }
+.ref-heading { padding: 6px 0; border-bottom: 1px solid var(--ws-line); margin-bottom: 14px }
+.ref-heading h2 { margin: 0; font-size: 14px; font-weight: 600 }
+.ref-panel header h3 { font-size: 19px; line-height: 1.45; margin: 0 0 6px; max-height: 4.35em; overflow: auto }
+.ref-panel header .ref-line { justify-content: flex-start; flex-wrap: wrap; font-size: 13px; color: var(--ws-secondary) }
+.ref-panel header span { margin-right: auto }
+.ref-panel button:not(.ws-icon), .ref-links a {
+  color: var(--ws-active);
+  padding: 5px 6px;
+  border-radius: 4px;
+  font-size: 13px;
+  text-decoration: none;
+}
+.ref-panel button:not(.ws-icon):enabled:hover, .ref-links a:hover { background: var(--ws-tint) }
+.ref-panel [role=alert] { color: var(--ws-danger) }
+.ref-panel > .ref-links, .ref-body { flex: 1; min-height: 0 }
+.ref-links { overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere }
+.ref-links small { flex-shrink: 0; color: var(--ws-muted) }
+.ref-links p { margin: 6px 0; line-height: 1.65; white-space: pre-wrap }
+.ref-links .ref-caption { color: var(--ws-secondary); font-size: 13px; margin-bottom: 16px }
+.ref-links article { padding: 12px 0; border-top: 1px solid var(--ws-line) }
+.ref-links article p { margin: 6px 0; color: var(--ws-secondary) }
+.ref-links > .ref-line, .ref-links article .ref-line:last-child { flex-wrap: wrap }
+.ref-links article .ref-line:last-child { justify-content: flex-start }
+.ref-links nav { font-size: 13px; font-variant-numeric: tabular-nums }
+.ref-body .ws-preview {
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding: 8px 6px 12px 0;
+  background: var(--ws-paper);
+  overscroll-behavior: contain;
+  font-size: 15px;
+  line-height: 1.8;
+}
+.ref-body .tiptap :is(h1,h2,h3,h4,h5,h6) { margin: 1em 0 .4em; line-height: 1.45 }
+.ref-body .tiptap p { margin: .6em 0 }
+.ref-body .tiptap img { height: auto }
+.ref-body .tiptap a { cursor: pointer }
+.ref-body .tiptap pre { white-space: pre-wrap }
+@media (max-width: 1000px) {
+  .ref-panel { padding-inline: 12px }
+  .ref-panel header h3 { font-size: 17px }
+}
+@media (max-width: 760px) {
+  .ref-links a { min-height: 40px; display: inline-flex; align-items: center }
+}

@@ -139,6 +139,11 @@
 .editor-prose h4 { font-size: 1.125em }
 .editor-prose h5 { font-size: 1em }
 .editor-prose h6 { font-size: 1em; color: var(--ws-secondary) }
+.editor-manuscript [data-chapter-number]::before {
+  content: attr(data-chapter-number);
+  margin-inline-end: .45em;
+  font-variant-numeric: tabular-nums;
+}
 .editor-prose > :first-child { margin-top: 0 }
 .editor-prose a { color: var(--ws-strong); text-decoration: underline; text-underline-offset: 3px }
 .editor-prose a:hover { color: var(--ws-active) }

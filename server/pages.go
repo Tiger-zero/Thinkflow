@@ -17,29 +17,35 @@ import (
 func (a *App) registerPages(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/pages", a.handle(a.listPages))
 	mux.HandleFunc("POST /api/pages", a.handle(a.createPage))
+	mux.HandleFunc("GET /api/page-settings", a.handle(a.getPageSettings))
+	mux.HandleFunc("PUT /api/timezone", a.handle(a.setTimeZone))
+	mux.HandleFunc("POST /api/today", a.handle(a.todayPage))
 	mux.HandleFunc("GET /api/pages/{id}", a.handle(a.getPage))
 	mux.HandleFunc("PATCH /api/pages/{id}", a.handle(a.updatePage))
 	mux.HandleFunc("DELETE /api/pages/{id}", a.handle(a.deletePage))
 	mux.HandleFunc("POST /api/pages/{id}/restore", a.handle(a.restorePage))
 	mux.HandleFunc("PUT /api/pages/{id}/content", a.handle(a.savePage))
 	mux.HandleFunc("GET /api/pages/{id}/history", a.handle(a.listHistory))
+	mux.HandleFunc("GET /api/pages/{id}/backlinks", a.handle(a.backlinks))
 	mux.HandleFunc("GET /api/pages/{id}/history/{version}", a.handle(a.getVersion))
 	mux.HandleFunc("PATCH /api/pages/{id}/history/{version}", a.handle(a.pinVersion))
 	mux.HandleFunc("POST /api/pages/{id}/history/{version}/restore", a.handle(a.savePage))
 	mux.HandleFunc("GET /api/search", a.handle(a.searchPages))
 }
 
-const pageFields = "p.id,p.title,p.parent_id,p.deleted_at,p.position,p.head_version"
+const pageFields = "p.id,p.title,p.parent_id,p.deleted_at,p.position,p.head_version,p.is_template,to_char(p.daily_date,'YYYY-MM-DD')"
 const instanceField = "(SELECT instance_id FROM backup_settings)"
 const defaultDoc = `{"type":"doc","content":[{"type":"paragraph"}]}`
 
 type pageMeta struct {
-	ID        string     `json:"id"`
-	Title     string     `json:"title"`
-	ParentID  *string    `json:"parentId"`
-	DeletedAt *time.Time `json:"deletedAt"`
-	Position  int64      `json:"position"`
-	Version   int        `json:"version"`
+	ID         string     `json:"id"`
+	Title      string     `json:"title"`
+	ParentID   *string    `json:"parentId"`
+	DeletedAt  *time.Time `json:"deletedAt"`
+	Position   int64      `json:"position"`
+	Version    int        `json:"version"`
+	IsTemplate bool       `json:"isTemplate,omitempty"`
+	DailyDate  *string    `json:"dailyDate,omitempty"`
 }
 type pageSnapshot struct {
 	pageMeta
@@ -49,7 +55,7 @@ type pageSnapshot struct {
 }
 
 func (a *App) listPages(w http.ResponseWriter, r *http.Request) error {
-	rows, err := a.db.Query(r.Context(), "SELECT "+pageFields+" FROM pages p WHERE owner_id=$1 ORDER BY p.position,p.id", ownerID(r))
+	rows, err := a.db.Query(r.Context(), "SELECT "+pageFields+" FROM pages p WHERE owner_id=$1 ORDER BY p.position,p.id", actorID(r))
 	if err != nil {
 		return err
 	}
@@ -66,8 +72,8 @@ func (a *App) getPage(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	err := a.db.QueryRow(ctx, `SELECT `+pageFields+","+instanceField+`,v.doc,v.created_at
         FROM pages p JOIN page_versions v ON (v.page_id,v.version)=(p.id,p.head_version)
-        WHERE p.id=$1 AND p.owner_id=$2 AND p.deleted_at IS NULL`, r.PathValue("id"), ownerID(r)).
-		Scan(&page.ID, &page.Title, &page.ParentID, &page.DeletedAt, &page.Position, &page.Version, &page.InstanceID, &page.Doc, &created)
+        WHERE p.id=$1 AND p.owner_id=$2 AND p.deleted_at IS NULL`, r.PathValue("id"), actorID(r)).
+		Scan(&page.ID, &page.Title, &page.ParentID, &page.DeletedAt, &page.Position, &page.Version, &page.IsTemplate, &page.DailyDate, &page.InstanceID, &page.Doc, &created)
 	if err != nil {
 		return pageError(err)
 	}
@@ -75,6 +81,17 @@ func (a *App) getPage(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return respond(w, 200, page)
+}
+
+func requireOwnedPage(ctx context.Context, db DBTX, owner, page string) error {
+	var ok bool
+	if err := db.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pages WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL)", page, owner).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return fail(404, "页面不存在")
+	}
+	return nil
 }
 
 func pageError(err error) error {
@@ -131,52 +148,6 @@ func nextPosition(ctx context.Context, tx pgx.Tx, owner string, parent *string) 
 	return pos, err
 }
 
-func (a *App) createPage(w http.ResponseWriter, r *http.Request) error {
-	var body struct {
-		Title    string          `json:"title"`
-		ParentID *string         `json:"parentId"`
-		Doc      json.RawMessage `json:"doc"`
-	}
-	if err := decode(r, &body); err != nil {
-		return err
-	}
-	name, err := pageTitle(body.Title)
-	if err != nil {
-		return err
-	}
-	if body.Doc == nil {
-		body.Doc = json.RawMessage(defaultDoc)
-	}
-	doc, err := inspectDocument(body.Doc, true)
-	if err != nil {
-		return err
-	}
-	ctx, owner := r.Context(), ownerID(r)
-	var id, instance string
-	err = a.write(ctx, func(tx pgx.Tx) error {
-		if err := lockTree(ctx, tx, owner); err != nil {
-			return err
-		}
-		if err := checkParent(ctx, tx, owner, "", body.ParentID); err != nil {
-			return err
-		}
-		pos, err := nextPosition(ctx, tx, owner, body.ParentID)
-		if err != nil {
-			return err
-		}
-		err = tx.QueryRow(ctx, `INSERT INTO pages(owner_id,parent_id,position,title)
-            VALUES($1,$2,$3,$4) RETURNING id,`+instanceField, owner, body.ParentID, pos, name).Scan(&id, &instance)
-		if err != nil {
-			return err
-		}
-		return insertVersion(ctx, tx, owner, id, 1, doc, nil, nil)
-	})
-	if err != nil {
-		return err
-	}
-	return respond(w, 201, M{"id": id, "instanceId": instance, "version": 1})
-}
-
 func reorderPage(ctx context.Context, tx pgx.Tx, owner, id string, parent *string, target int64) (int64, error) {
 	rows, err := tx.Query(ctx, `SELECT id FROM pages WHERE id<>$1 AND owner_id=$2
         AND parent_id IS NOT DISTINCT FROM $3::uuid AND deleted_at IS NULL ORDER BY position,id`, id, owner, parent)
@@ -196,16 +167,21 @@ func reorderPage(ctx context.Context, tx pgx.Tx, owner, id string, parent *strin
 
 func (a *App) updatePage(w http.ResponseWriter, r *http.Request) error {
 	var body struct {
-		Title    json.RawMessage `json:"title"`
-		ParentID json.RawMessage `json:"parentId"`
-		Position json.RawMessage `json:"position"`
+		requestScope
+		IsTemplate *bool           `json:"isTemplate"`
+		Title      json.RawMessage `json:"title"`
+		ParentID   json.RawMessage `json:"parentId"`
+		Position   json.RawMessage `json:"position"`
 	}
 	if err := decode(r, &body); err != nil {
 		return err
 	}
-	ctx, owner, id := r.Context(), ownerID(r), r.PathValue("id")
+	ctx, owner, id := r.Context(), actorID(r), r.PathValue("id")
 	err := a.write(ctx, func(tx pgx.Tx) error {
 		if err := lockTree(ctx, tx, owner); err != nil {
+			return err
+		}
+		if err := body.verify(ctx, tx, owner); err != nil {
 			return err
 		}
 		var title string
@@ -252,7 +228,8 @@ func (a *App) updatePage(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, "UPDATE pages SET title=$1,parent_id=$2,position=$3,updated_at=now() WHERE id=$4", title, parent, pos, id)
+		_, err = tx.Exec(ctx, `UPDATE pages SET title=$1,parent_id=$2,position=$3,
+            is_template=COALESCE($5,is_template),updated_at=now() WHERE id=$4`, title, parent, pos, id, body.IsTemplate)
 		return err
 	})
 	if err != nil {
@@ -262,7 +239,7 @@ func (a *App) updatePage(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (a *App) deletePage(w http.ResponseWriter, r *http.Request) error {
-	ctx, owner, id := r.Context(), ownerID(r), r.PathValue("id")
+	ctx, owner, id := r.Context(), actorID(r), r.PathValue("id")
 	var deleted int64
 	err := a.write(ctx, func(tx pgx.Tx) error {
 		if err := lockTree(ctx, tx, owner); err != nil {
@@ -279,7 +256,7 @@ func (a *App) deletePage(w http.ResponseWriter, r *http.Request) error {
 		if deleted == 0 {
 			return fail(404, "页面不存在")
 		}
-		return nil
+		return revokeShares(ctx, tx, owner, "trash", "")
 	})
 	if err != nil {
 		return err
@@ -288,7 +265,7 @@ func (a *App) deletePage(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (a *App) restorePage(w http.ResponseWriter, r *http.Request) error {
-	ctx, owner, id := r.Context(), ownerID(r), r.PathValue("id")
+	ctx, owner, id := r.Context(), actorID(r), r.PathValue("id")
 	var restored []string
 	err := a.write(ctx, func(tx pgx.Tx) error {
 		if err := lockTree(ctx, tx, owner); err != nil {

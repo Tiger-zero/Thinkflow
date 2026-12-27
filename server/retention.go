@@ -71,7 +71,7 @@ func (a *App) retention(ctx context.Context, owner string) (retentionPolicy, err
 	return p, err
 }
 func (a *App) getRetention(w http.ResponseWriter, r *http.Request) error {
-	p, err := a.retention(r.Context(), ownerID(r))
+	p, err := a.retention(r.Context(), actorID(r))
 	if err != nil {
 		return err
 	}
@@ -94,7 +94,7 @@ func (a *App) setRetention(w http.ResponseWriter, r *http.Request) error {
 	err = a.write(ctx, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE users SET retention_enabled=$2, retention_full_hours=$3, retention_hourly_days=$4,
    retention_next_run=CASE WHEN retention_enabled<>$2 OR retention_full_hours<>$3 OR retention_hourly_days<>$4
-   THEN now() ELSE retention_next_run END WHERE id=$1`, ownerID(r), p.Enabled, p.FullHours, p.HourlyDays)
+   THEN now() ELSE retention_next_run END WHERE id=$1`, actorID(r), p.Enabled, p.FullHours, p.HourlyDays)
 		return err
 	})
 	if err != nil {
@@ -113,7 +113,7 @@ func (a *App) reviewRetention(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	ctx, owner := r.Context(), ownerID(r)
+	ctx, owner := r.Context(), actorID(r)
 	var result impact
 	if r.Pattern == "POST /api/retention/run" {
 		if !input.Confirm {

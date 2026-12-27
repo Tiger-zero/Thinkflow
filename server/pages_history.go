@@ -2,16 +2,12 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -32,16 +28,16 @@ func positiveVersion(raw string) (int, error) {
 }
 
 func insertVersion(ctx context.Context, tx pgx.Tx, owner, id string, version int, doc document, key, hash *string) error {
-	if err := indexDocument(ctx, tx, id, owner, doc); err != nil {
+	if err := indexDocument(ctx, tx, id, owner, doc.index); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO page_versions(page_id,version,doc,request_key,request_hash)
         VALUES($1,$2,$3,$4,$5)`, id, version, doc.raw, key, hash); err != nil {
 		return err
 	}
-	if len(doc.assets) > 0 {
+	if len(doc.index.assets) > 0 {
 		_, err := tx.Exec(ctx, `INSERT INTO version_assets(page_id,version,asset_id)
-            SELECT $1,$2,unnest($3::text[]::uuid[])`, id, version, doc.assets)
+            SELECT $1,$2,unnest($3::text[]::uuid[])`, id, version, doc.index.assets)
 		return err
 	}
 	return nil
@@ -52,7 +48,7 @@ func (a *App) savePage(w http.ResponseWriter, r *http.Request) error {
 	if err := decode(r, &body); err != nil {
 		return err
 	}
-	if body.BaseVersion < 1 || body.BaseVersion >= 1<<31-1 || body.Key == "" || utf8.RuneCountInString(body.Key) > 128 || strings.ContainsRune(body.Key, 0) {
+	if body.BaseVersion < 1 || body.BaseVersion >= 1<<31-1 || !validRequestKey(body.Key) {
 		return fail(400, "缺少基线版本或有效的请求键")
 	}
 	restore := 0
@@ -66,13 +62,11 @@ func (a *App) savePage(w http.ResponseWriter, r *http.Request) error {
 	}
 	// Hash the request before materializing server-assigned block IDs. A
 	// retried restore also consumes its own key, even after the source expires.
-	input, err := json.Marshal([]any{body.BaseVersion, restore, body.Doc})
+	hash, err := requestHash(body.BaseVersion, restore, body.Doc)
 	if err != nil {
-		return fail(400, "无效的保存请求")
+		return err
 	}
-	digest := sha256.Sum256(input)
-	hash := hex.EncodeToString(digest[:])
-	ctx, id, owner := r.Context(), r.PathValue("id"), ownerID(r)
+	ctx, id, owner := r.Context(), r.PathValue("id"), actorID(r)
 	status := http.StatusOK
 	var reply M
 	err = a.write(ctx, func(tx pgx.Tx) error {
@@ -132,7 +126,7 @@ func (a *App) savePage(w http.ResponseWriter, r *http.Request) error {
 		if err := insertVersion(ctx, tx, owner, id, head+1, doc, &body.Key, &hash); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "UPDATE pages SET head_version=$2,updated_at=now() WHERE id=$1", id, head+1); err != nil {
+		if _, err := tx.Exec(ctx, "UPDATE pages SET head_version=$2,link_index_version=$2,updated_at=now() WHERE id=$1", id, head+1); err != nil {
 			return err
 		}
 		reply = M{"version": head + 1}
@@ -184,13 +178,20 @@ func (a *App) listHistory(w http.ResponseWriter, r *http.Request) error {
 	}
 	rows, err := a.db.Query(r.Context(), `SELECT v.version,v.created_at,v.pinned`+versionsForPage+`
         AND ($3::int IS NULL OR v.version < $3)
-        ORDER BY v.version DESC LIMIT $4`, r.PathValue("id"), ownerID(r), cursor, limit)
+        ORDER BY v.version DESC LIMIT $4`, r.PathValue("id"), actorID(r), cursor, limit)
 	if err != nil {
 		return err
 	}
 	versions, err := pgx.CollectRows(rows, pgx.RowToStructByPos[versionSummary])
 	if err != nil {
 		return err
+	}
+	// Every live page has a head. Only pagination can legitimately yield no
+	// history for the owner. Do not acknowledge an inaccessible page.
+	if len(versions) == 0 {
+		if err := requireOwnedPage(r.Context(), a.db, actorID(r), r.PathValue("id")); err != nil {
+			return err
+		}
 	}
 	return respond(w, 200, versions)
 }
@@ -204,7 +205,7 @@ func (a *App) getVersion(w http.ResponseWriter, r *http.Request) error {
 		versionSummary
 		Doc json.RawMessage `json:"doc"`
 	}
-	err = a.db.QueryRow(r.Context(), `SELECT v.version,v.created_at,v.pinned,v.doc`+versionsForPage+` AND v.version=$3`, r.PathValue("id"), ownerID(r), v).
+	err = a.db.QueryRow(r.Context(), `SELECT v.version,v.created_at,v.pinned,v.doc`+versionsForPage+` AND v.version=$3`, r.PathValue("id"), actorID(r), v).
 		Scan(&data.Version, &data.CreatedAt, &data.Pinned, &data.Doc)
 	if err != nil {
 		return versionError(err)
@@ -228,7 +229,7 @@ func (a *App) pinVersion(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx, id := r.Context(), r.PathValue("id")
 	err = a.write(ctx, func(tx pgx.Tx) error {
-		row, err := tx.Exec(ctx, "SELECT id FROM pages WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL FOR UPDATE", id, ownerID(r))
+		row, err := tx.Exec(ctx, "SELECT id FROM pages WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL FOR UPDATE", id, actorID(r))
 		if err != nil {
 			return err
 		}

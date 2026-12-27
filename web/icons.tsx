@@ -1,4 +1,7 @@
 const paths: Record<string, string> = {
+  share: 'M17 8a3 3 0 1 1 0-6 3 3 0 1 1 0 6ZM6 15a3 3 0 1 1 0-6 3 3 0 1 1 0 6Zm11 7a3 3 0 1 1 0-6 3 3 0 1 1 0 6ZM8.5 10.4l6-3.8m-6 6.8 6 3.9',
+  calendar: 'M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM7.5 3v4m9-4v4M3 10h18m-14 5h3v3H7z',
+  copy: 'M9 8h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Zm6-3V3H3v12h1',
   file: 'M5.5 3.5h13a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2ZM7.5 9.5h6M7.5 14.5h9',
   eye: 'M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
   hidden: 'M3 3l18 18M9 5.5Q16 3 22 12l-3 4M6 7l-4 5q6 9 14 6.5M9 10a3.5 3.5 0 0 0 5 5',
@@ -10,6 +13,8 @@ const paths: Record<string, string> = {
   logout: 'M10 3H5q-2 0-2 2v14q0 2 2 2h5M9 12h12l-4-4m4 4-4 4',
   clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 6.5V12l3.5 2',
   outline: 'M4 5h16M8 10h12M8 15h12M4 20h16',
+  numbering: 'M9 6h12M9 17h12M3 4l2-1v6M3 14a2 2 0 1 1 4 1l-4 5h4',
+  stats: 'M4 20h16M6 16v-5M12 16V4M18 16V8',
   newPage: 'M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M9 15l1-4L19 2l3 3-9 9z',
   import: 'M4 15v4q0 2 2 2h12q2 0 2-2v-4M12 16V3m-5 5 5-5 5 5',
   exchange: 'M3 8h17l-4-4m5 12H4l4 4',

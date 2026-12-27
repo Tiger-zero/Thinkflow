@@ -4,9 +4,10 @@ import { Schema, Fragment } from '@tiptap/pm/model'
 import { EditorState } from '@tiptap/pm/state'
 import { history, undo, redo } from '@tiptap/pm/history'
 import {
-  chapters, moveSection, blockOffset, duplicateFragment, foldPlugin, applyFold, editedTextPath, outlineRows, headingAtLine,
+  chapters, chapterNumbers, moveSection, blockOffset, duplicateFragment, foldPlugin, applyFold, editedTextPath, outlineRows, headingAtLine,
 } from '../web/editor/sections.ts'
 import { blockEdit, applyEdit, matchesEdit } from '../web/editor/changes.ts'
+import { documentStats } from '../web/document.ts'
 
 const attrs={id:{default:null}}
 const schema=new Schema({nodes:{
@@ -30,6 +31,35 @@ const modelView=(doc,plugins=[])=>{
   return view
 }
 const ids=doc=>doc.content.content.map(n=>n.attrs.id)
+test('顶层标题按实际父子关系编号，折叠、跳级、移动和撤销后按文档顺序更新',()=>{
+  const plugin=foldPlugin(), view=modelView(manual,[plugin])
+  const numbers=()=>[...chapterNumbers(chapters(view.state.doc)).values()]
+  assert.deepEqual(numbers(),['1','1.1','1.1.1','1.2','2'])
+  const skipped = schema.node('doc',null,[heading('a',2,'甲'),heading('b',5,'乙'),heading('c',3,'丙'),heading('d',1,'丁')])
+  assert.deepEqual([...chapterNumbers(chapters(skipped)).values()],['1','1.1','1.2','2'])
+  applyFold(view,new Set(['control']),true)
+  const labels = () => plugin.getState(view.state).decorations.find()
+    .map(d=>[view.state.doc.nodeAt(d.from).attrs.id,d.type.attrs['data-chapter-number']]).filter(([,label])=>label)
+  assert.deepEqual(labels(),[['assembly','1'],['control','1.1'],['wiring','1.1.1'],['inspection','1.2'],['next','2']])
+  assert.ok(view.state.doc.eq(manual))
+  assert.equal(undo(view.state,view.dispatch),false)
+  view.dispatch(view.state.tr.insertText('补充',2))
+  assert.equal(labels().length,5)
+  assert.ok(moveSection(view,'control','inspection',true))
+  assert.deepEqual(labels()[1],['inspection','1.1'])
+  assert.ok(undo(view.state,view.dispatch))
+  assert.deepEqual(labels()[1],['control','1.1'])
+  applyFold(view,new Set(),false)
+  assert.deepEqual(labels(),[])
+})
+test('按需统计正文非空白码点与嵌套待办，不计附件属性和任务容器',()=>{
+  const p = text => ({type:'paragraph',content:[{type:'text',text}]})
+  const child = {type:'taskItem',attrs:{checked:true},content:[p('丙')]}
+  const parent = {type:'taskItem',attrs:{checked:false},content:[p(' 乙\t'),{type:'taskList',content:[child]}]}
+  const doc = {type:'doc',content:[p('甲\nA　🚀'),{type:'taskList',content:[parent]}, {type:'image',attrs:{alt:'说明'}}]}
+  assert.deepEqual(documentStats(doc),{characters:5,tasks:2,completed:1})
+  assert.deepEqual(documentStats({type:'doc',content:[p('　 ')]}),{characters:0,tasks:0,completed:0})
+})
 test('move and undo an entire chapter with nested headings, a figure and table as one change',()=>{
   const view=modelView(manual)
   const outline=chapters(view.state.doc)

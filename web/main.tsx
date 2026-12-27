@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { createRoot } from 'react-dom/client'
 import App from './App'
+import { feature } from './feature'
 import './workspace.css'
 
 // Take the fingerprint before Vite injects links for dynamically loaded features.
@@ -17,4 +18,13 @@ function prepareOffline() {
     .catch((err) => console.warn('离线应用壳注册失败', err))
 }
 
-createRoot(document.getElementById('root')!).render(<App prepareOffline={prepareOffline} />)
+// Never bootstrap the personal workspace (including its offline identity)
+// for a sharing URL, even if an old service worker serves the app shell.
+const root = createRoot(document.getElementById('root')!)
+if (location.pathname.startsWith('/s/')) {
+  document.title = 'Thinkflow · 只读分享'
+  const Reader = feature('分享页', () => import('./sharing/Reader'))
+  root.render(<Reader id={location.pathname.slice(3).replace(/\/$/, '')} />)
+} else {
+  root.render(<App prepareOffline={prepareOffline} />)
+}

@@ -1,0 +1,43 @@
+.ws-search-filters {
+  display: grid;
+  grid-template-columns: 9.5em minmax(0, 1fr);
+  gap: 12px;
+  margin: 12px 0 4px;
+}
+.ws-dialog .ws-search-filters label {
+  color: var(--ws-secondary);
+  gap: 4px;
+}
+.ws-dialog .ws-search-filters select {
+  color: var(--ws-ink);
+  text-overflow: ellipsis;
+}
+@media (max-width: 480px) {
+  .ws-search-filters {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+    gap: 8px;
+  }
+  .ws-dialog .ws-search-filters select {
+    min-height: 44px;
+    padding-inline: 6px;
+    font-size: 16px;
+  }
+}
+.ws-dialog .ws-results > button[aria-selected=true] {
+  background: var(--ws-surface);
+  border-color: var(--ws-border);
+}
+.ws-search-status {
+  text-align: center;
+  color: var(--ws-muted);
+  font-size: 13px;
+}
+.ws-search-filters.ws-search-one-filter { grid-template-columns: minmax(0, 1fr) }
+.ws-results.ws-search-preview { grid-template-columns: minmax(0, 1fr) auto }
+.ws-dialog .ws-search-preview > button.ws-search-side {
+  display: block;
+  align-self: center;
+  color: var(--ws-active);
+  font-size: 13px;
+  white-space: nowrap;
+}

@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { after, test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { diagram } from './manual.mjs'
+import documents from '../fixtures/documents.json' with {type:'json'}
+import { copyDoc } from '../../web/document.ts'
 
 const { E2E_ORIGIN: baseURL, E2E_USER: username, E2E_PASSWORD: password } = process.env
 assert(baseURL && username && password, '需要 E2E_ORIGIN、E2E_USER 和 E2E_PASSWORD')
@@ -14,12 +16,16 @@ const browser = await chromium.launch({
 })
 after(() => browser.close())
 
+// Share only the login cookie so this suite and the other smoke checks fit
+// within the server's login limit. Each test still has separate browser storage.
+let authState
 const doc = (...texts) => ({
   type: 'doc',
   content: texts.map(text => ({ type: 'paragraph', content: [{ type: 'text', text }] })),
 })
-async function fixture(t, ...texts) {
-  const context = await browser.newContext({ baseURL, viewport: desktop, serviceWorkers: 'block' })
+const fixture = (t, ...texts) => documentFixture(t, doc(...texts))
+async function documentFixture(t, initial) {
+  const context = await browser.newContext({ baseURL, viewport: desktop, serviceWorkers: 'block', storageState: authState })
   t.after(() => context.close())
   const page = await context.newPage()
   page.setDefaultTimeout(8000)
@@ -28,8 +34,11 @@ async function fixture(t, ...texts) {
     assert(response.ok(), method + ' ' + path + ' HTTP ' + response.status())
     return response.json()
   }
-  await api('login', 'POST', { username, password })
-  const { id } = await api('pages', 'POST', { title: t.name + ' ' + randomUUID(), doc: doc(...texts) })
+  if (!authState) {
+    await api('login', 'POST', { username, password })
+    authState = await context.storageState()
+  }
+  const { id } = await api('pages', 'POST', { title: t.name + ' ' + randomUUID(), doc: initial })
   const path = 'pages/' + id
   const button = name => page.getByRole('button', { name, exact: true })
   const editor = page.locator('.ws-document .tiptap')
@@ -71,6 +80,136 @@ async function pausePost(page, path, send, during) {
   return response.json()
 }
 
+async function moreAction(button, name) {
+  await button('更多操作').click()
+  await button(name).click()
+}
+
+test('章节编号、文档统计和阅读保护不改正文或版本，移动端和历史入口仍受保护', async t => {
+  const heading = (level,text) => ({ type:'heading',attrs:{level},content:[{type:'text',text}] })
+  const task = (checked,text,children=[]) => ({
+    type:'taskItem',attrs:{checked},content:[...doc(text).content,...children],
+  })
+  const tasks = {type:'taskList',content:[task(true,'甲', [{type:'taskList',content:[task(false,'乙')]}])]}
+  const content = [heading(1,'一'),heading(3,'二'),{type:'blockquote',content:[heading(2,'引')]},
+    ...doc(' A　🚀 ').content,tasks,heading(1,'三')]
+  const {page,button,editor,api,path,ready} = await documentFixture(t, {type:'doc',content})
+  const original = await api(path)
+  const writes = []
+  page.on('request', r => { if (r.method() !== 'GET' && r.url().includes('/api/')) writes.push(r.url()) })
+  await moreAction(button,'显示章节编号')
+  const numbers = () => editor.locator('[data-chapter-number]').evaluateAll(nodes=>nodes.map(n=>n.dataset.chapterNumber))
+  assert.deepEqual(await numbers(),['1','1.1','2'])
+  assert.equal(await editor.locator('h1').first().textContent(),'一')
+  const rows = page.locator('.editor-outline-row')
+  assert.deepEqual(await rows.locator('[data-chapter-number]').evaluateAll(ns=>ns.map(n=>n.dataset.chapterNumber)),await numbers())
+  await rows.first().hover()
+  await rows.first().getByLabel('折叠章节').click()
+  assert.equal(await rows.count(),2)
+  assert.deepEqual(await numbers(),['1','1.1','2'])
+  await moreAction(button,'文档统计')
+  const dialog = page.getByRole('dialog')
+  assert.match(await dialog.innerText(),/非空白字符\s*8/)
+  assert.match(await dialog.innerText(),/已完成任务\s*1\s*\/\s*2/)
+  await button('关闭').click()
+  await moreAction(button,'开启阅读保护')
+  await page.locator('.ws-document .tiptap[contenteditable=false]').waitFor()
+  await rows.first().getByLabel('展开章节').click()
+  await editor.locator('p').first().click()
+  await page.keyboard.press('Control+z')
+  await page.keyboard.insertText('误写')
+  const box = editor.getByRole('checkbox').first()
+  if (await box.isEnabled()) await box.click()
+  assert.ok(await box.isChecked())
+  assert.equal(await page.locator('.editor-toolbar,.editor-gutter,.editor-outline-step').count(),0)
+  assert.equal(await page.locator('.ws-row[draggable=true]').count(),0)
+  assert.equal(await button('新建页面').isEnabled(),false)
+  await button('版本历史').click()
+  await page.getByRole('button',{name:/^v1 ·/}).click()
+  await page.getByLabel('版本正文').waitFor()
+  assert.equal(await button('将 v1 恢复为新版').isEnabled(),false)
+  await button('关闭').click()
+  await moreAction(button,'导出文档')
+  await button('下载 Markdown').waitFor()
+  assert.equal(await page.getByLabel('选择导入文件').count(),0)
+  await button('关闭').click()
+  await page.reload()
+  await page.locator('.ws-document .tiptap[contenteditable=false]').waitFor()
+  assert.deepEqual(await numbers(),['1','1.1','2'])
+  await page.setViewportSize({width:390,height:800})
+  await button('退出阅读保护').click()
+  assert.equal(await editor.getAttribute('contenteditable'),'false')
+  await page.setViewportSize(desktop)
+  await ready()
+  await moreAction(button,'隐藏章节编号')
+  assert.deepEqual(await numbers(),[])
+  assert.deepEqual(writes,[])
+  assert.deepEqual(await api(path),original)
+})
+
+test('阅读保护中搜索折叠长章内的段落会展开并滚动到实际目标', async t => {
+  const term = randomUUID()
+  const content = [
+    { type:'heading', attrs:{level:2}, content:[{type:'text',text:'章节'}] },
+    ...doc(...Array(50).fill('说明'),term).content,
+  ]
+  const { page, button, editor, api, path } = await documentFixture(t, {type:'doc',content})
+  await moreAction(button,'显示章节编号')
+  await moreAction(button,'开启阅读保护')
+  const row = page.locator('.editor-outline-row').first()
+  await row.hover()
+  await row.getByLabel('折叠章节').click()
+  const target = editor.getByText(term,{exact:true})
+  await target.waitFor({state:'hidden'})
+  await button('搜索').click()
+  await page.getByLabel('搜索页名或正文').fill(term)
+  await page.getByRole('listbox').getByRole('option').filter({hasText:term}).click()
+  await target.waitFor()
+  await page.locator('.ws-document[aria-busy=false]').waitFor()
+  assert.ok(await target.evaluate(node=>{
+    const frame = node.closest('.ws-document').getBoundingClientRect()
+    const rect = node.getBoundingClientRect()
+    return rect.top>=frame.top && rect.bottom<=frame.bottom+1
+  }), '章节已展开，但目标段落不在视口内')
+  assert.equal(await editor.locator('h2').getAttribute('data-chapter-number'),'1')
+  assert.equal((await api(path)).version,1)
+})
+
+test('阅读保护保留已经接受的上传和输入，待上传文件受保护，统计读取最新草稿', async t => {
+  const { page, button, editor, saved, append, server } = await fixture(t, '甲')
+  await append('乙')
+  await moreAction(button,'文档统计')
+  const dialog = page.getByRole('dialog')
+  assert.match(await dialog.innerText(),/非空白字符\s*2/)
+  assert.doesNotMatch(await dialog.innerText(),/任务/)
+  await button('关闭').click()
+  await saved()
+  await editor.locator('p').first().click()
+  await page.keyboard.press('End')
+  await button('插入图片').click()
+  const image = { name:'已选图片.png', mimeType:'image/png', buffer:diagram(1) }
+  await pausePost(page, 'assets', () => page.getByLabel('选择上传文件').setInputFiles(image), async () => {
+    await moreAction(button,'开启阅读保护')
+    await page.getByText(/已接收的上传/).waitFor()
+  })
+  await editor.locator('img').waitFor()
+  await saved()
+  await server(['甲乙','图片'],3)
+  await button('退出阅读保护').click()
+  await page.route('**/api/assets', route=>route.fulfill({status:503,json:{message:'稍后重试'}}), {times:1})
+  await editor.locator('p').first().click()
+  await button('插入图片').click()
+  await page.getByLabel('选择上传文件').setInputFiles(image)
+  await button('重试').waitFor()
+  await moreAction(button,'开启阅读保护')
+  assert.ok(await button('重试').isDisabled())
+  assert.ok(await button('移除').isDisabled())
+  await button('退出阅读保护').click()
+  await button('移除').click()
+  await page.locator('.editor-uploads').waitFor({state:'hidden'})
+  await server(['甲乙','图片'],3)
+})
+
 test('上传跨越只读切换后，删除乙段仍保留图片和丙段', async t => {
   const { page, button, editor, ready, saved, append, server } = await fixture(t, '甲', '乙', '丙')
   await editor.locator('p').first().click()
@@ -103,6 +242,53 @@ test('上传跨越只读切换后，删除乙段仍保留图片和丙段', async
   await append('修改')
   await saved()
   await server(['甲修改', '图片', '丙'], 4)
+})
+
+test('同一页旧请求晚到，离线重载仍读取第二次打开时的新版', async t => {
+  const { page, api, ready, editor } = await fixture(t, '首页')
+  const title = '延迟回读 ' + randomUUID()
+  const first = await api('pages', 'POST', { title, doc: doc('第一版') })
+  const path = 'pages/' + first.id
+  await page.reload()
+  await ready()
+  const open = page.getByRole('navigation', { name: '工作区页面' }).getByRole('button', { name: title, exact: true })
+  const url = '**/api/' + path
+  const held = Promise.withResolvers()
+  await page.route(url, route => held.resolve(route), { times: 1 })
+  await open.click()
+  const slow = await held.promise
+  const snapshot = await slow.fetch()
+  await api(path + '/content', 'PUT', {
+    baseVersion: 1, baseInstanceId: first.instanceId, key: randomUUID(), doc: doc('第二版'),
+  })
+  await open.click()
+  await editor.getByText('第二版', { exact: true }).waitFor()
+  const finished = page.waitForEvent('requestfinished', request => request === slow.request())
+  await slow.fulfill({ response: snapshot })
+  await finished
+  await page.route(url, route => route.abort('internetdisconnected'), { times: 1 })
+  await page.reload()
+  await ready()
+  assert.equal(await editor.textContent(), '第二版')
+})
+
+test('富文本样例保存并恢复历史后，嵌套格式、块 ID 和内部链接一致', async t => {
+  const { page, api, path, editor, append, saved, button } = await documentFixture(t, copyDoc(documents.current))
+  const before = await api(path)
+  await append('已修改')
+  await saved()
+  const changed = await api(path)
+  assert.equal(changed.version, 2)
+  assert.equal(changed.doc.content[1].content[0].text, '检查电源已修改')
+  assert.deepEqual(changed.doc.content[2], before.doc.content[2])
+  await button('版本历史').click()
+  await page.getByRole('button', { name: /^v1 ·/ }).click()
+  await button('将 v1 恢复为新版').click()
+  await editor.getByText('检查电源', { exact: true }).waitFor()
+  const restored = await api(path)
+  assert.equal(restored.version, 3)
+  assert.deepEqual(restored.doc, before.doc)
+  assert.equal(await editor.locator('blockquote a').getAttribute('href'), '#b-' + restored.doc.content[0].attrs.id)
 })
 
 test('历史恢复已提交但回读失败时禁止编辑，重试只读取新版', async t => {
@@ -309,7 +495,23 @@ test('旧回执重试期间继续输入，保留草稿并对照最新正文', as
   const receipt = await replay(() => button('重试保存').click())
   assert.deepEqual(receipt, { version: 2, headVersion: 3 })
   await button('查看两个版本').click()
-  assert.equal(await page.getByLabel('编辑合并稿').textContent(), '其他窗口第三版')
+  const merge = page.getByLabel('编辑合并稿')
+  assert.equal(await merge.textContent(), '其他窗口第三版')
+  await merge.click()
+  await page.keyboard.press('End')
+  await page.keyboard.insertText('手工合并')
+  const apply = button('采用合并稿并保存')
+  assert.ok(await apply.isEnabled())
+  await page.setViewportSize({width:650, height:810})
+  await page.locator('.ws-document .tiptap[contenteditable=false]').waitFor()
+  assert.equal(await merge.getAttribute('contenteditable'),'false')
+  assert.ok(await apply.isDisabled())
+  assert.ok(await page.getByRole('dialog').getByRole('button',{name:'将草稿另存为新页'}).isDisabled())
+  await page.setViewportSize(desktop)
+  await ready()
+  assert.equal(await merge.getAttribute('contenteditable'),'true')
+  assert.equal(await merge.textContent(),'其他窗口第三版手工合并')
+  assert.ok(await apply.isEnabled())
   await checkHead()
   await page.reload()
   await ready()

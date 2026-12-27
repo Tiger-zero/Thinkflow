@@ -5,7 +5,9 @@ import {createHash} from 'node:crypto'
 import {mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {createServer} from 'vite'
+import {loadWeb} from './web-modules.mjs'
+import documents from './fixtures/documents.json' with {type:'json'}
+import {getSchema} from '@tiptap/core'
 import {unzipSync,zipSync,strToU8,strFromU8} from 'fflate'
 
 // Validate imported JSON with the same Go schema used by HTTP saves.
@@ -15,14 +17,52 @@ const binary=join(dir,'thinkflow')
 execFileSync('go',['build','-o',binary,'.'])
 const inspectDoc=doc=>execFileSync(binary,['validate-doc'],{input:JSON.stringify(doc),stdio:'pipe'})
 
-const server=await createServer({configFile:false,logLevel:'silent',server:{middlewareMode:true,hmr:false},appType:'custom',optimizeDeps:{noDiscovery:true,include:[]}})
-after(()=>server.close())
-const {validHref}=await server.ssrLoadModule('/web/editor/schema.ts')
-const {readMarkdown,writeMarkdown,textOf}=await server.ssrLoadModule('/web/markdown.ts')
-const {checkDoc,pageMarkdown,makePackage,openPackage,importPackage}=await server.ssrLoadModule('/web/portable.ts')
+const {validHref,manuscriptExtensions}=await loadWeb('editor/schema.ts')
+const {readMarkdown,writeMarkdown,textOf}=await loadWeb('markdown.ts')
+const {checkDoc,pageMarkdown,makePackage,openPackage,importPackage}=await loadWeb('portable.ts')
 const id=()=>crypto.randomUUID()
 const text=(s,marks=[])=>({type:'text',text:s,marks})
 const block=(type,content=[],attrs={})=>({type,content,attrs:{id:id(),...attrs}})
+
+test('同一正文经编辑器、块复制、草稿另存、Markdown 和 ZIP 往返后均可保存',async()=>{
+  const schema=getSchema(manuscriptExtensions)
+  const {duplicateFragment}=await loadWeb('editor/sections.ts')
+  const {copyDoc}=await loadWeb('document.ts')
+  const {current}=documents
+  const original=structuredClone(current)
+  const edited=schema.nodeFromJSON(current)
+  const copied=edited.copy(duplicateFragment(edited.content)).toJSON()
+  const origin='https://nas.example',pid=id()
+  const {zip}=await makePackage(current,'格式样例',pid,assert.fail,origin)
+  const imported=await importPackage(await openPackage(zip),assert.fail,origin)
+  const markdown=readMarkdown(pageMarkdown(current,pid,origin).markdown).doc
+  for(const doc of [edited.toJSON(),copied,copyDoc(current),markdown,imported]) {
+    checkDoc(doc)
+    inspectDoc(doc)
+    assert.equal(textOf(doc),textOf(current))
+    const [bold,,link]=doc.content[2].content[0].content
+    assert.equal(bold.marks[0].type,'bold')
+    assert.equal(link.marks[0].attrs.href,'#b-'+doc.content[0].attrs.id)
+  }
+  for(const doc of [copied,markdown,imported])
+    assert.notEqual(doc.content[0].attrs.id,current.content[0].attrs.id)
+  assert.deepEqual(current,original)
+})
+test('旧正文在导入时补 ID，错误结构和重复标记在前后端均被拒绝',async()=>{
+  for(const doc of documents.invalid) {
+    assert.throws(()=>checkDoc(doc))
+    assert.throws(()=>inspectDoc(doc))
+  }
+  const {legacy}=documents
+  assert.throws(()=>inspectDoc(legacy))
+  const origin='https://nas.example'
+  const {zip}=await makePackage(legacy,'旧版',id(),assert.fail,origin)
+  const imported=await importPackage(await openPackage(zip),assert.fail,origin)
+  assert.equal(textOf(imported),textOf(legacy))
+  assert.ok(imported.content[0].attrs.id)
+  checkDoc(imported)
+  inspectDoc(imported)
+})
 
 test('链接在插入前检查路由大小写与百分号编码，合法目标可由 Go 保存',()=>{
   const uid=id().toUpperCase()
@@ -122,6 +162,18 @@ test('Markdown 重新导入时仅重写同源本页块链接，跨页和跨站�
   for(const node of formatted.doc.content[1].content)
     assert.equal(node.marks[0].attrs.href,'#b-'+formatted.doc.content[0].attrs.id)
 })
+test('Markdown 不将重复锚点指向任一同名块，空段落的锚点也不会落入后一段',()=>{
+  const target=id(),anchor='<a id="b-'+target+'"></a>',link='[目标](#b-'+target+')'
+  const {doc,warnings}=readMarkdown([anchor,'甲',anchor.toUpperCase(),'乙',link].join('\n\n'))
+  assert.equal(doc.content.at(-1).content[0].marks[0].attrs.href,'#b-'+target)
+  assert.ok(warnings.some(w=>w.includes('重复')))
+  const empty=block('paragraph'),after=block('paragraph',[text('下一段',[{type:'link',attrs:{href:'#b-'+empty.attrs.id}}])])
+  const imported=readMarkdown(pageMarkdown({type:'doc',content:[empty,after]},id(),'https://nas.example').markdown)
+  assert.deepEqual(imported.warnings,[])
+  assert.equal(textOf(imported.doc.content[0]),'')
+  assert.equal(imported.doc.content[1].content[0].marks[0].attrs.href,'#b-'+imported.doc.content[0].attrs.id)
+  inspectDoc(imported.doc)
+})
 test('ZIP 只重映射包内目标，跨站导入时包外链接仍指向来源站点',async()=>{
   const origin='https://nas.example:8923',dest='https://new.example',pid=id()
   const head=block('heading',[text('开头')],{level:2}),path='/p/'+pid
@@ -134,6 +186,10 @@ test('ZIP 只重映射包内目标，跨站导入时包外链接仍指向来源�
   const {zip}=await makePackage(doc,'来源页',pid,noAssets,origin)
   const pkg=await openPackage(zip)
   const html=strFromU8(pkg.files['index.html'])
+  const md=readMarkdown(strFromU8(pkg.files['document.md']))
+  assert.ok(pkg.manifest.warnings.some(w=>w.includes('首块')))
+  assert.deepEqual(md.warnings,[])
+  for(const link of md.doc.content.slice(4,6)) assert.equal(link.content[0].marks[0].attrs.href,origin+path)
   const external=[origin+other,origin+missing,...outside]
   assert.deepEqual(Array.from(html.matchAll(/href="([^"]+)"/g),m=>m[1]),
     [anchor,anchor,anchor,'#document','#document',...external])
@@ -146,13 +202,70 @@ test('ZIP 只重映射包内目标，跨站导入时包外链接仍指向来源�
   assert.deepEqual(links(imported),[updated,updated,updated,updated,updated,...external])
   assert.deepEqual(links(pkg.doc),hrefs)
 })
+test('已不存在的块保留原锚点并提示，不能指向新文档的首块',async()=>{
+  const origin='https://nas.example',pid=id(),missing='#b-'+id()
+  const doc={type:'doc',content:[block('paragraph',[text('已删除',[{type:'link',attrs:{href:missing}}])])]}
+  const standalone=pageMarkdown(doc,pid,origin)
+  const {zip}=await makePackage(doc,'失效引用',pid,assert.fail,origin)
+  const pkg=await openPackage(zip)
+  for (const warnings of [standalone.warnings,pkg.manifest.warnings]) assert.ok(warnings.some(w=>w.includes('未找到目标')))
+  const markdown=readMarkdown(standalone.markdown)
+  assert.ok(markdown.warnings.some(w=>w.includes('未找到目标')))
+  for (const imported of [markdown.doc,await importPackage(pkg,assert.fail,origin)])
+    assert.equal(imported.content[0].content[0].marks[0].attrs.href,missing)
+})
+test('嵌套块裸锚点在 Markdown 提示回源，在 ZIP 离线页和重新导入时指向实际段落',async()=>{
+  const origin='https://nas.example',pid=id(),nested=block('paragraph',[text('表格原文')])
+  const anchor='#b-'+nested.attrs.id,path='/p/'+pid,other='/p/'+id()+anchor
+  const link=href=>block('paragraph',[text('查看',[{type:'link',attrs:{href}}])])
+  const table=block('table',[block('tableRow',[block('tableHeader',[nested])])])
+  const doc={type:'doc',content:[table,link(anchor),link(anchor),link(other)]}
+  const standalone=pageMarkdown(doc,pid,origin)
+  const {zip}=await makePackage(doc,'表格',pid,assert.fail,origin)
+  const pkg=await openPackage(zip)
+  assert.deepEqual(pkg.manifest.externalLinks,[other])
+  for(const warnings of [standalone.warnings,pkg.manifest.warnings])
+    assert.equal(warnings.filter(w=>w.includes('Markdown') && w.includes('顶层')).length,1)
+  for(const md of [standalone.markdown,strFromU8(pkg.files['document.md'])]) {
+    const {doc:copy,warnings}=readMarkdown(md)
+    assert.deepEqual(warnings,[])
+    for(const n of copy.content.slice(1,3)) assert.equal(n.content[0].marks[0].attrs.href,origin+path+anchor)
+    assert.ok(copy.content[3].content[0].marks[0].attrs.href.endsWith(other))
+    inspectDoc(copy)
+  }
+  const html=strFromU8(pkg.files['index.html'])
+  assert.ok(html.includes('id="'+anchor.slice(1)+'"') && html.includes('href="'+anchor+'"'))
+  const imported=await importPackage(pkg,assert.fail,'https://new.example')
+  const paragraph=imported.content[0].content[0].content[0].content[0]
+  assert.notEqual(paragraph.attrs.id,nested.attrs.id)
+  assert.equal(imported.content[1].content[0].marks[0].attrs.href,'#b-'+paragraph.attrs.id)
+  assert.equal(imported.content[3].content[0].marks[0].attrs.href,origin+other)
+  inspectDoc(imported)
+  const unknown=pageMarkdown(doc,undefined,origin)
+  assert.ok(unknown.warnings.some(w=>w.includes('顶层')))
+  assert.ok(unknown.markdown.includes('('+anchor+')'))
+})
+test('Markdown 展平多段表格时保留段内的页面和顶层块引用',()=>{
+  const origin='https://nas.example',pid=id(),head=block('paragraph',[text('目标')])
+  const other='/p/'+id(),anchor='#b-'+head.attrs.id
+  const links=[anchor,other].map((href,i)=>block('paragraph',[text('引用'+i,[{type:'link',attrs:{href}}])]))
+  const table=block('table',[block('tableRow',[block('tableHeader',links)])])
+  const result=pageMarkdown({type:'doc',content:[head,table]},pid,origin)
+  assert.ok(result.warnings.some(w=>w.includes('展平')))
+  const {doc}=readMarkdown(result.markdown)
+  const cell=doc.content[1].content[0].content[0].content[0]
+  assert.deepEqual(cell.content.flatMap(n=>n.marks?.map(m=>m.attrs.href)||[]),['#b-'+doc.content[0].attrs.id,other])
+  inspectDoc(doc)
+})
 test('指向引用内段落的链接在 Markdown 保留原址，在 ZIP 的 HTML 和正文中可定位',async()=>{
   const origin='https://nas.example',pid=id(),nested=block('paragraph',[text('目标')])
   const anchor='#b-'+nested.attrs.id,href=origin+'/p/'+pid+anchor
   const doc={type:'doc',content:[block('blockquote',[nested]),block('paragraph',[text('跳转',[{type:'link',attrs:{href}}])])]}
   const {zip}=await makePackage(doc,'引用',pid,assert.fail,origin)
   const pkg=await openPackage(zip)
-  for(const md of [pageMarkdown(doc,pid,origin).markdown,strFromU8(pkg.files['document.md'])]) {
+  const standalone=pageMarkdown(doc,pid,origin)
+  assert.ok(standalone.warnings.some(w=>w.includes('顶层')))
+  for(const md of [standalone.markdown,strFromU8(pkg.files['document.md'])]) {
     assert.ok(md.includes('[跳转]('+href+')'))
     assert.deepEqual(readMarkdown(md).warnings,[])
   }

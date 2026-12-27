@@ -1,42 +1,53 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { EditorContent, useEditor, useEditorState, type Editor as TiptapEditor } from '@tiptap/react'
 import { Fragment, type Node as PMNode } from '@tiptap/pm/model'
-import { uuid } from './data'
-import { sourceBlockId } from './links'
+import { referenceTarget, unavailableTarget, type ReferenceTarget } from './references/target'
 import { blockEdit, type BlockEdit } from './editor/changes'
-import { closeHistory } from '@tiptap/pm/history'
+import { dispatchIsolated } from './editor/transactions'
 import { TextSelection } from '@tiptap/pm/state'
 import type { EditorView } from '@tiptap/pm/view'
-import { manuscriptExtensions, validHref } from './editor/schema'
-import { applyFold, blockOffset, chapters, duplicateFragment, editedTextPath, headingAtLine, moveRange, moveSection, pendingKey, type Chapter } from './editor/sections'
-import { storedFiles, storeFile, type PendingFile } from './editor/files'
-import { pasteMedia, samePicture, type PasteFile } from './editor/clipboard'
+import { manuscriptExtensions } from './editor/schema'
+import LinkDialog from './editor/LinkDialog'
+import { captureLink, type LinkTarget } from './editor/references'
+import type { SearchSource } from './search/SearchDialog'
+import type { InsertChild } from './pages/creation'
+import { applyFold, blockOffset, chapters, duplicateFragment, editedTextPath, headingAtLine, moveRange, moveSection, type Chapter } from './editor/sections'
+import { commands, executeCommand, menuKey, paletteIds, slashTarget, tableSize, type CommandId, type CommandTarget } from './editor/commands'
+import { currentBlock, useFileQueue } from './editor/useFileQueue'
+import { PendingFiles, RecentImages, ImagePreview } from './editor/Images'
+import type { upload } from './assets'
+import { pasteMedia, type PasteFile } from './editor/clipboard'
 import Outline from './editor/Outline'
 import { Icon } from './editor/icons'
 import './editor/editor.css'
 
-interface Props {
+interface Props extends SearchSource {
   pageId: string,
+  editorRef: React.RefObject<TiptapEditor | null>
+  sessionId: string,
+  onBacklinks: (blockId: string) => void
+  onNewChild: (insert: InsertChild) => void
+  onReference: (target: ReferenceTarget, preview: boolean) => void
   title: string,
+  numbered: boolean,
   desktopOutline: boolean, mobileOutline: boolean, onCloseOutline: () => void,
   initialOutline?: {id:string, level:number, text:string}[],
   content: any, readOnly?: boolean, jump?: {id: string, seq: number},
   onChange: (patch: BlockEdit, before: PMNode, after: PMNode) => void
-  onUpload: (file: File) => Promise<{id: string, name: string, mime: string}>
+  uploadInstanceId?: string
+  onUpload: typeof upload
 }
 interface Point { x: number, y: number }
-interface Menu extends Point { kind: 'slash' | 'plus' | 'toolbar', query: string, start: number, selected: number, anchor?: string }
+type Menu = Point & CommandTarget & {query:string, selected:number}
 interface Gutter { id: string, top: number }
-const choices = [
-  ['p','正文','T','段落 paragraph text'], ['h1','一级标题','H1','heading title 标题1 biaoti'],
-  ['h2','二级标题','H2','heading title 标题2 biaoti'], ['h3','三级标题','H3','heading title 标题3 biaoti'],
-  ['bullet','无序列表','list','bullet list liebiao'], ['ordered','有序列表','ordered','ordered list liebiao'],
-  ['task','待办列表','task','task todo 任务清单 daiban'], ['quote','引用','quote','quote yinyong'],
-  ['image','图片','image','image tupian photo'], ['file','附件','attach','attachment file fujian'],
-  ['table','普通表格','table','table biaoge'], ['code','代码块','code','code daima'],
-  ['h4','四级标题','H4','heading title 标题4'], ['h5','五级标题','H5','heading title 标题5'], ['h6','六级标题','H6','heading title 标题6'],
-]
-const filterChoices = (query: string) => choices.filter(c => c.join(' ').toLowerCase().includes(query.trim().toLowerCase()))
+const formatIds = ['bold','italic','underline','strike','inlineCode','link'] as const
+const floatingWidth = formatIds.length * 31 + 8
+const tableIds = ['addRow','addColumn','deleteRow','deleteColumn'] as const
+
+function keyHint(id: CommandId) {
+  const command = commands[id]
+  if ('nativeKey' in command) return command.nativeKey.replace('Mod', /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl')
+}
 const pageKey = () => location.pathname
 function readFolds(): Set<string> {
   try { return new Set(JSON.parse(localStorage.getItem('thinkflow-folds:'+pageKey()) || '[]')) } catch { return new Set() }
@@ -44,23 +55,16 @@ function readFolds(): Set<string> {
 function place(x: number,y: number,height: number,width: number): CSSProperties {
   return {left: Math.max(6,Math.min(innerWidth-width-6,x)), top: Math.max(6, Math.min(innerHeight-height-6,y))}
 }
-function Button({label, icon, onClick, pressed}: {label: string, icon: string, onClick: () => void, pressed?: boolean}) {
-  return <button type="button" className="editor-tool" aria-label={label} title={label} aria-pressed={pressed} onMouseDown={e => e.preventDefault()} onClick={onClick}><Icon name={icon} size={18}/></button>
+function Button({label, icon, onClick, pressed, shortcut}: {label: string, icon: string, onClick: () => void, pressed?: boolean, shortcut?: string}) {
+  return <button type="button" className="editor-tool" aria-label={label} title={shortcut ? label+' ('+shortcut+')' : label} aria-pressed={pressed} onMouseDown={e => e.preventDefault()} onClick={onClick}><Icon name={icon} size={18}/></button>
 }
 function equalOutline(a: Chapter[], b: Chapter[]) {
   return a.length === b.length && a.every((s,i) => s.id === b[i].id && s.title === b[i].title && s.level === b[i].level && s.parent === b[i].parent)
 }
-function currentBlock(view: EditorView) {
-  const { $from } = view.state.selection
-  const pos = $from.depth ? $from.before(1) : $from.pos
-  return {pos, node: view.state.doc.nodeAt(pos)}
-}
-
 function Editor(props: Props) {
   const propsRef = useRef(props)
   propsRef.current = props
   const shell = useRef<HTMLDivElement>(null)
-  const uploader = useRef<HTMLInputElement>(null)
   const [outline, setOutline] = useState<Chapter[]>(() => {
     const parents: Chapter[] = []
     return (props.initialOutline || []).map(h => {
@@ -79,19 +83,14 @@ function Editor(props: Props) {
   const menuRef = useRef<Menu | null>(null)
   const setMenu = (value: Menu | null) => { menuRef.current = value; reactSetMenu(value) }
   const [floating, setFloating] = useState<Point | null>(null)
-  const [link, setLink] = useState<string | null>(null)
+  const [link, setLink] = useState<(LinkTarget & {href?:string}) | null>(null)
   const [notice, setNotice] = useState<ReactNode>('')
-  const [files, setFiles] = useState<PendingFile[]>([])
-  const [uploading, setUploading] = useState('')
-  const uploads = useRef<{file:PendingFile, retry:boolean}[]>([])
-  const busy = useRef(false)
   const drag = useRef('')
   const [line, setLine] = useState<number | null>(null)
   const dropPosition = useRef(0)
-  const fileKind = useRef<'image' | 'attachment'>('attachment')
-  const uploadAt = useRef<number | null>(null)
   const dismissedSlash = useRef('')
-  const alive = useRef(true)
+  const [recentOpen, setRecentOpen] = useState(false)
+  const [image, setImage] = useState<HTMLImageElement>()
   const composing = useRef(false)
   const gutterFrame = useRef(0)
   const readOnly = !!props.readOnly
@@ -136,6 +135,13 @@ function Editor(props: Props) {
     onFocus({editor}) { actions.current.update(editor.view) },
     onTransaction({editor, transaction}) {
       if (transaction.selectionSet || transaction.docChanged) actions.current.update(editor.view)
+      if (!transaction.docChanged || propsRef.current.readOnly || composing.current || !editor.view.hasFocus()) return
+      const target = captureLink(editor,propsRef.current.pageId,transaction)
+      if (target) {
+        setMenu(null)
+        setFloating(null)
+        setLink(target)
+      }
     },
     onUpdate({editor, transaction}) {
       const before = transaction.before, after = editor.state.doc
@@ -162,11 +168,18 @@ function Editor(props: Props) {
       propsRef.current.onChange(patch, before, after)
     },
   })
+  useLayoutEffect(() => {
+    props.editorRef.current = editor
+    return () => { props.editorRef.current = null }
+  }, [editor, props.editorRef])
   const format = useEditorState({
     editor,
     selector: ({editor: ed}) => ({
       bold: ed?.isActive('bold'),
       italic: ed?.isActive('italic'),
+      underline: ed?.isActive('underline'),
+      strike: ed?.isActive('strike'),
+      inlineCode: ed?.isActive('code'),
       link: ed?.isActive('link'),
       table: ed?.isActive('table'),
     }),
@@ -191,22 +204,18 @@ function Editor(props: Props) {
     if (empty || !($from.parent.isTextblock)) setFloating(null)
     else {
       const at = view.coordsAtPos(from), end = view.coordsAtPos(to)
-      setFloating({x: (at.left+end.left)/2-65,y:at.top-41})
+      setFloating({x: (at.left+end.left-floatingWidth)/2,y:at.top-44})
     }
-    const typed = $from.parent.type.name === 'paragraph' && empty && $from.parentOffset <= 33
-      ? $from.parent.textBetween(0,$from.parentOffset,'','\n') : ''
-    const signature = $from.start()+':'+typed
-    if (/^\/[^/\s]{0,32}$/.test(typed) && dismissedSlash.current !== signature) {
-      const rect = view.coordsAtPos(from), q = typed.slice(1), old = menuRef.current
-      setMenu({kind:'slash',x:rect.left-4,y:rect.bottom+5,query:q,start:from-typed.length,selected:old?.kind==='slash' && old.query===q ? old.selected : 0})
+    const slash = slashTarget(view.state.selection)
+    if (slash && dismissedSlash.current !== slash.start+':'+slash.query) {
+      const rect = view.coordsAtPos(from), old = menuRef.current
+      setMenu({...slash, x:rect.left-4, y:rect.bottom+5, selected:old?.kind==='slash' && old.query===slash.query ? old.selected : 0})
     } else if (menuRef.current?.kind === 'slash') setMenu(null)
-    if (!typed.startsWith('/')) dismissedSlash.current = ''
+    if (!slash) dismissedSlash.current = ''
   }
   actions.current.update = refreshSelection
   useLayoutEffect(() => {
-    alive.current = true
     return () => {
-      alive.current = false
       cancelAnimationFrame(gutterFrame.current)
       gutterFrame.current = 0
     }
@@ -215,9 +224,6 @@ function Editor(props: Props) {
     if (!editor) return
     const initial = chapters(editor.state.doc)
     setOutline(cached => equalOutline(cached,initial) ? cached : initial)
-    applyFold(editor.view,readFolds())
-    const page = pageKey()
-    storedFiles(page).then(restored => { if (alive.current && pageKey()===page) setFiles(restored) }).catch(()=>{})
   },[editor])
   useLayoutEffect(() => {
     editor?.setEditable(!readOnly, false)
@@ -227,22 +233,27 @@ function Editor(props: Props) {
     setBlockMenu(null)
     setFloating(null)
     setLink(null)
+    setRecentOpen(false)
     setMoving(null)
     drag.current = ''
     setLine(null)
   }, [editor, readOnly])
+  useLayoutEffect(() => {
+    if (editor) applyFold(editor.view, folded, props.numbered)
+  }, [editor, folded, props.numbered])
   const saveFolds = useCallback((ids:Set<string>) => {
+    // A jump must reveal its target before scrollIntoView reads the layout.
+    if (editor) applyFold(editor.view, ids, props.numbered)
     setFolded(ids)
-    if (editor) applyFold(editor.view,ids)
     try { localStorage.setItem('thinkflow-folds:'+pageKey(),JSON.stringify([...ids])) } catch { /* Folding remains available for this session. */ }
-  }, [editor])
+  }, [editor, props.numbered])
   function jumpTo(id:string, writeHash:boolean, focus = true) {
     if (!editor || editor.isDestroyed) return
     const {view} = editor, pos = blockOffset(view.state.doc,id)
-    if (pos === null) { setNotice('这个内容块已移除。'); return }
-    const next = readFolds()
+    if (pos === null) { setNotice(unavailableTarget); return }
+    const next = new Set(folded)
     for (const c of chapters(view.state.doc)) if (c.start < pos && c.end > pos) next.delete(c.id)
-    if (next.size !== folded.size || [...next].some(item => !folded.has(item))) saveFolds(next)
+    if (next.size !== folded.size) saveFolds(next)
     if (focus && !readOnly) {
       const node = view.state.doc.nodeAt(pos)
       const caret = node?.isTextblock ? pos+1+node.content.size : pos
@@ -316,165 +327,44 @@ function Editor(props: Props) {
     saveFolds(ids)
   }, [folded, saveFolds])
   const move = useCallback((source:string,target:string,after:boolean) => {
-    if (editor && moveSection(editor.view,source,target,after)) jump(source)
+    if (editor?.isEditable && moveSection(editor.view,source,target,after)) jump(source)
   }, [editor, jump])
-  function openFiles(kind:'image'|'attachment',at:number) {
-    fileKind.current=kind; uploadAt.current=at
-    if (uploader.current) { uploader.current.accept = kind==='image' ? 'image/png,image/jpeg,image/webp,image/gif,image/avif' : ''; uploader.current.click() }
-  }
-  function markerRange(p:PendingFile, view:EditorView) {
-    const pos = p.placeholder ? blockOffset(view.state.doc,p.placeholder) : null
-    if (pos === null) return null
-    const node = view.state.doc.nodeAt(pos)!
-    const intact = node.type.name === 'paragraph' && node.textContent === '待上传：'+p.alt
-    return {from:intact ? pos : pos + node.nodeSize, to:pos + node.nodeSize}
-  }
-  async function removePending(p:PendingFile) {
-    await storeFile(p,true)
-    setFiles(old=>old.filter(item=>item.id!==p.id))
-  }
-  async function sendFile(p:PendingFile, current:TiptapEditor, retry=false) {
-    const {view} = current
-    const active = () => alive.current && !current.isDestroyed && p.page === pageKey()
-    function comparedSource() {
-      const pos = p.compareId ? blockOffset(view.state.doc,p.compareId) : null
-      return pos !== null ? view.state.doc.nodeAt(pos)?.attrs.src : null
-    }
-    const existing = p.placeholder ? blockOffset(view.state.doc,p.placeholder) : null
-    const inserted = existing === null ? null : view.state.doc.nodeAt(existing)
-    // A previous insertion can succeed even if deleting its IndexedDB entry failed.
-    if ((inserted && ['image','attachment'].includes(inserted.type.name)) ||
-        (retry && blockOffset(view.state.doc,p.id) !== null)) {
-      await removePending(p)
-      return
-    }
-    const src = comparedSource()
-    if (src && await samePicture(p.file,src)) {
-      if (!active()) return
-      if (comparedSource() === src) {
-        const marker = markerRange(p,view)
-        if (marker && marker.from < marker.to) current.commands.deleteRange(marker)
-        await removePending(p)
-        return
-      }
-    }
-    if (!active()) return
-    const asset = await propsRef.current.onUpload(p.file)
-    const isImage = p.kind === 'image' && /^image\/(png|jpeg|webp|gif|avif)$/i.test(asset.mime)
-    let dimensions: {width:number, height:number} | undefined
-    if (isImage && typeof createImageBitmap === 'function') {
-      try {
-        const bitmap = await createImageBitmap(p.file)
-        dimensions = {width:bitmap.width, height:bitmap.height}
-        bitmap.close()
-      } catch { /* Some browsers can display formats their bitmap decoder cannot open. */ }
-    }
-    if (!active()) return
-    const anchor = p.anchor ? blockOffset(view.state.doc,p.anchor) : null
-    const pos = pendingKey.getState(view.state)?.get(p.id) ?? (anchor!==null ? anchor+(view.state.doc.nodeAt(anchor)?.nodeSize||0) : view.state.doc.content.size)
-    const marker = markerRange(p,view)
-    const id = marker && marker.from < marker.to ? p.placeholder : p.id
-    const node=isImage ? {type:'image',attrs:{id,src:'/api/assets/'+asset.id,assetId:asset.id,alt:p.alt || asset.name,...dimensions}} : {type:'attachment',attrs:{id,assetId:asset.id,name:asset.name}}
-    if (p.placeholder && !marker && !retry) throw new Error('待上传位置已移除，可在光标处重试。')
-    const range = marker ?? (p.placeholder && retry ? view.state.selection.from : pos)
-    if (!current.commands.insertContentAt(range,node,{updateSelection:false})) throw new Error('插入文件失败，请重试。')
-    view.dispatch(view.state.tr.setMeta(pendingKey,{id:p.id}))
-    await removePending(p)
-  }
-  async function enqueue(file:PendingFile, retry=false) {
-    if (!editor || !alive.current || editor.isDestroyed || file.page !== pageKey()) return
-    uploads.current.push({file,retry})
-    if (busy.current) return
-    busy.current=true
-    try {
-      // Drain newly added batches too. Failed files stay in IndexedDB for
-      // explicit retry, without stopping or retrying the rest of the queue.
-      while (uploads.current.length && alive.current && !editor.isDestroyed && file.page === pageKey()) {
-        const job = uploads.current.shift()!
-        setUploading(job.file.id)
-        try { await sendFile(job.file,editor,job.retry) }
-        catch (err) {
-          if (alive.current) setNotice('文件尚未插入。'+(err instanceof Error ? err.message : '请重试上传。'))
-        }
-      }
-    } finally {
-      busy.current=false
-      if (alive.current) setUploading('')
-    }
-  }
-  function queueFiles(input:File[], pos:number, kind?:'image'|'attachment', pasted?: PasteFile[]) {
-    if (!editor || readOnly || !input.length) return
-    const entries = input.map((file,i) => ({
-      placeholder:pasted?.[i].placeholder, alt:pasted?.[i].alt, compareId:pasted?.[i].compareId,
-      page:pageKey(), id:uuid(), file, kind:kind ?? (file.type.startsWith('image/') ? 'image' as const : 'attachment' as const),
-      anchor:currentBlock(editor.view).node?.attrs.id,
-    }))
-    // Register every insertion point immediately. IndexedDB serializes writes
-    // to this store, so newly persisted files are queued in selection order.
-    for (const p of entries) {
-      editor.view.dispatch(editor.state.tr.setMeta(pendingKey,{id:p.id,pos}))
-      void storeFile(p).then(()=>{
-        if (!alive.current || editor.isDestroyed || p.page !== pageKey()) return
-        setFiles(old=>old.some(item=>item.id===p.id) ? old : [...old,p])
-        void enqueue(p)
-      },()=>{
-        if (!alive.current || editor.isDestroyed || p.page !== pageKey()) return
-        editor.view.dispatch(editor.state.tr.setMeta(pendingKey,{id:p.id}))
-        setNotice('无法暂存文件「'+p.file.name+'」，请检查本机存储空间后重新选择。')
-      })
-    }
-  }
+  const queue = useFileQueue(editor, {
+    instanceId:props.uploadInstanceId, userId:props.userId, pageId:props.pageId, sessionId:props.sessionId,
+  },readOnly,props.onUpload,setNotice)
+  const {uploader, pickFiles, acceptFiles, queueFiles} = queue
   actions.current.pasteFiles=items=>queueFiles(items.map(item=>item.file),editor?.state.selection.from ?? 0,undefined,items)
   actions.current.fileDrop=queueFiles
-  function choose(key:string) {
-    if (!editor) return
-    const m=menuRef.current
+  function choose(id:CommandId) {
+    if (!editor || editor.isDestroyed || readOnly || composing.current || editor.view.composing) return
+    const target = menuRef.current
     setMenu(null); setFloating(null); setBlockMenu(null)
-    let chain=editor.chain()
-    if (m?.kind==='slash') chain=chain.deleteRange({from:m.start,to:editor.state.selection.from})
-    if (m?.kind==='plus' && m.anchor) {
-      const pos=blockOffset(editor.state.doc,m.anchor)
-      if (pos!==null) {
-        const end=pos+editor.state.doc.nodeAt(pos)!.nodeSize
-        chain=chain.insertContentAt(end,{type:'paragraph'}).setTextSelection(end+1)
-      }
-    }
-    let success=true
-    if (/^h[1-6]$/.test(key)) success=chain.setHeading({level:+key[1] as 1|2|3|4|5|6}).run()
-    else switch(key) {
-      case 'p': success=chain.setParagraph().run(); break
-      case 'bullet': success=chain.toggleBulletList().run(); break
-      case 'ordered': success=chain.toggleOrderedList().run(); break
-      case 'task': success=chain.toggleTaskList().run(); break
-      case 'quote': success=chain.toggleBlockquote().run(); break
-      case 'code': success=chain.toggleCodeBlock().run(); break
-      case 'table': success=chain.insertTable({rows:3,cols:3,withHeaderRow:true}).run(); break
-      case 'image': case 'file':
-        chain.run(); editor.view.focus(); openFiles(key==='image' ? 'image':'attachment',editor.state.selection.from); return
-    }
-    // The palette input is still focused until React removes it. Deliver the next
-    // input to the committed ProseMirror selection in this event, before the next frame.
-    editor.view.focus()
-    if (!success) setNotice('这个位置无法插入所选内容块。')
+    if (target?.kind === 'slash') dismissedSlash.current = target.start+':'+target.query
+    const success = executeCommand(editor,id,target ?? undefined,{pickFiles, newChild:props.onNewChild, editLink(href) {
+      const selection = captureLink(editor,props.pageId)
+      if (selection) setLink({...selection,href})
+      else setNotice('当前位置或选区不支持链接。')
+    }})
+    // Restore focus now, before the next keystroke reaches the palette input.
+    if (id !== 'link' && id !== 'child') editor.view.focus()
+    if (!success && target) setNotice('这个位置无法插入所选内容块。')
   }
   actions.current.key = (event, view) => {
-    if (readOnly || composing.current || view.composing || event.isComposing || event.keyCode===229) return false
-    const m=menuRef.current
-    if (!m) return false
-    if (event.key==='Escape') {
-      const {$from}=view.state.selection
-      dismissedSlash.current=$from.start()+':'+$from.parent.textBetween(0,$from.parentOffset)
-      setMenu(null); return true
-    }
-    const items=filterChoices(m.query)
-    if (!items.length) return false
-    if (event.key==='ArrowDown' || event.key==='ArrowUp') {
-      setMenu({...m,selected:(m.selected+items.length+(event.key==='ArrowDown'?1:-1))%items.length})
+    const m = menuRef.current
+    if (!m || readOnly || composing.current || view.composing) return false
+    const action = menuKey(m,event)
+    if (!action) return false
+    if (action === 'ignore') return true
+    if (action === 'close') {
+      if (m.kind === 'slash') dismissedSlash.current = m.start+':'+m.query
+      setMenu(null)
+    } else if ('id' in action) {
+      choose(action.id)
+    } else {
+      setMenu({...m,selected:action.selected})
       requestAnimationFrame(()=>document.querySelector('.editor-option.selected')?.scrollIntoView({block:'nearest'}))
-      return true
     }
-    if (event.key==='Enter') { choose(items[m.selected%items.length][0]); return true }
-    return false
+    return true
   }
   function hit(target:EventTarget|null) {
     if (!editor || !(target instanceof Element)) return null
@@ -487,7 +377,7 @@ function Editor(props: Props) {
   function toolbarMenu(button:HTMLElement) {
     if (menu?.kind === 'toolbar') { setMenu(null); return }
     const r=button.getBoundingClientRect()
-    setMenu({kind:'toolbar',query:'',selected:0,start:0,x:r.left,y:r.bottom+4})
+    setMenu({kind:'toolbar',query:'',selected:0,x:r.left,y:r.bottom+4})
     setBlockMenu(null)
   }
   function dropAt(e:React.DragEvent, commit:boolean) {
@@ -526,29 +416,31 @@ function Editor(props: Props) {
     }
   }
   function blockAction(action:string) {
-    if (!blockMenu || !editor) return
+    if (!blockMenu || !editor?.isEditable) return
     const pos=blockOffset(editor.state.doc,blockMenu.id)
     if (pos===null) return
     const node=editor.state.doc.nodeAt(pos)!
     setBlockMenu(null)
     if (action==='link') {
       void copyBlockLink(blockMenu.id)
+    } else if (action==='backlinks') {
+      props.onBacklinks(blockMenu.id)
     } else if (action==='copy' || action==='delete') {
-      const tr = closeHistory(editor.state.tr)
+      const tr = editor.state.tr
       if (action==='copy') tr.insert(pos+node.nodeSize, duplicateFragment(Fragment.from(node), linkSource))
       else tr.deleteRange(pos, pos+node.nodeSize)
-      editor.view.dispatch(tr)
-      editor.view.dispatch(closeHistory(editor.state.tr))
+      dispatchIsolated(editor.view, tr)
       editor.view.focus()
     } else if (action==='move') setMoving(blockMenu.id)
     else if (action==='fold') fold(blockMenu.id)
   }
-  const openLink=()=>{ setLink(String(editor?.getAttributes('link').href||'')); setFloating(null) }
-  const formatTools=(float=false)=><>
-    <Button label={float?'选区加粗':'加粗'} icon="bold" pressed={format?.bold} onClick={()=>editor?.chain().focus().toggleBold().run()}/>
-    <Button label={float?'选区斜体':'斜体'} icon="italic" pressed={format?.italic} onClick={()=>editor?.chain().focus().toggleItalic().run()}/>
-    <Button label={float?'选区链接':'插入链接'} icon="link" pressed={format?.link} onClick={openLink}/>
-  </>
+  const formatTools = (float=false) => formatIds.map(id => {
+    const {label,icon} = commands[id]
+    const name = float ? '选区'+label : id==='link' ? '插入链接' : label
+    return <Button key={id} label={name} icon={icon} shortcut={keyHint(id)} pressed={format?.[id]} onClick={()=>choose(id)}/>
+  })
+  const items = menu ? paletteIds(menu.query) : []
+  const size = menu ? tableSize(menu.query) : undefined
   const isHeadingMenu=blockMenu && outline.find(c=>c.id===blockMenu.id)
   return <div className={'editor-manuscript'+(props.desktopOutline?'':' outline-closed')+(outline.length?'':' outline-empty')+(readOnly?' is-reading':'')}>
     <div className="editor-work">
@@ -559,72 +451,77 @@ function Editor(props: Props) {
         <div className="editor-toolbar" role="toolbar" aria-label="正文工具栏">
           <button className="editor-insert" aria-expanded={menu?.kind==='toolbar'} onMouseDown={e=>e.preventDefault()} onClick={e=>toolbarMenu(e.currentTarget)}><Icon name="plus"/>插入<Icon name="chevron" size={14}/></button>
           <i/>{formatTools()}<i/>
-          <Button label="插入图片" icon="image" onClick={()=>choose('image')}/><Button label="插入表格" icon="table" pressed={format?.table} onClick={()=>choose('table')}/>
-          <i/><Button label="撤销" icon="undo" onClick={()=>editor?.chain().focus().undo().run()}/><Button label="重做" icon="redo" onClick={()=>editor?.chain().focus().redo().run()}/>
+          <Button label="插入图片" icon={commands.image.icon} onClick={()=>choose('image')}/>
+          <Button label="最近图片" icon="recentImages" onClick={()=>setRecentOpen(true)}/>
+          <Button label="插入表格" icon={commands.table.icon} pressed={format?.table} onClick={()=>choose('table')}/>
+          <Button label="插入分割线" icon={commands.divider.icon} onClick={()=>choose('divider')}/>
+          <i/>{(['undo','redo'] as const).map(id =>
+            <Button key={id} label={commands[id].label} icon={commands[id].icon} shortcut={keyHint(id)} onClick={()=>choose(id)}/>)}
           {editor && format?.table && <div className="editor-table-tools" role="group" aria-label="表格工具">
-            <button onMouseDown={e=>e.preventDefault()} onClick={()=>editor.chain().focus().addRowAfter().run()}>增加一行</button>
-            <button onMouseDown={e=>e.preventDefault()} onClick={()=>editor.chain().focus().addColumnAfter().run()}>增加一列</button>
-            <button onMouseDown={e=>e.preventDefault()} onClick={()=>editor.chain().focus().deleteRow().run()}>删除行</button>
-            <button onMouseDown={e=>e.preventDefault()} onClick={()=>editor.chain().focus().deleteColumn().run()}>删除列</button>
+            {tableIds.map(id => <button key={id} onMouseDown={e=>e.preventDefault()} onClick={()=>choose(id)}>{commands[id].label}</button>)}
           </div>}
         </div>
       </div>}
       {notice && <div className="editor-notice" role="status">{notice}<Button label="关闭提示" icon="close" onClick={()=>setNotice('')}/></div>}
-      {files.length>0 && <div className="editor-uploads">{files.map(p=><div key={p.id}><Icon name="attach"/><span>{p.file.name}</span>{uploading===p.id?'上传中…':<><span>待上传</span><button disabled={!!uploading||readOnly} onClick={()=>{
-        if (!busy.current) void enqueue(p,true)
-      }}>重试</button><button disabled={!!uploading||readOnly} onClick={async()=>{try{await removePending(p)
-        if (alive.current && editor && !editor.isDestroyed && p.page === pageKey()) {
-          const marker = markerRange(p,editor.view)
-          if (marker && marker.from < marker.to) editor.commands.deleteRange(marker)
-        }}catch(e){setNotice(String(e))}}}>移除</button></>}</div>)}</div>}
+      <PendingFiles queue={queue} readOnly={readOnly} />
+      {editor && recentOpen && !readOnly && <RecentImages key={queue.page} editor={editor} queue={queue} close={()=>setRecentOpen(false)} />}
+      {image && <ImagePreview image={image} close={()=>setImage(undefined)} />}
       <div className="editor-paper" ref={shell} onMouseMove={e=>{if (!readOnly && !blockMenu && !drag.current && editor) {const b=hit(e.target);if (b) showGutter(editor.view,b.pos)}}}
         onDragOverCapture={e=>dropAt(e,false)} onDropCapture={e=>dropAt(e,true)}>
         {gutter && !readOnly && <div className="editor-gutter" style={{top:gutter.top}}>
-          <button type="button" aria-label="在块后插入" title="在块后插入" onMouseDown={e=>e.preventDefault()} onClick={e=>{const r=e.currentTarget.getBoundingClientRect();setMenu({kind:'plus',anchor:gutter.id,query:'',start:0,selected:0,x:r.left,y:r.bottom});setBlockMenu(null)}}><Icon size={14} name="plus"/></button>
+          <button type="button" aria-label="在块后插入" title="在块后插入" onMouseDown={e=>e.preventDefault()} onClick={e=>{const r=e.currentTarget.getBoundingClientRect();setMenu({kind:'plus',anchor:gutter.id,query:'',selected:0,x:r.left,y:r.bottom});setBlockMenu(null)}}><Icon size={14} name="plus"/></button>
           <button type="button" draggable aria-label="块操作与拖动" title="点击操作，拖动排序" onDragStart={e=>{drag.current=gutter.id;e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('application/x-manuscript-block',gutter.id);setBlockMenu(null);setMenu(null)}}
             onDragEnd={()=>{drag.current='';setLine(null)}} onMouseDown={e=>{if (!e.currentTarget.draggable)e.preventDefault()}} onClick={e=>{const r=e.currentTarget.getBoundingClientRect();setBlockMenu({id:gutter.id,x:r.left,y:r.bottom});setMenu(null)}}><Icon size={15} name="grip"/></button>
         </div>}
         {line!==null && <div className="editor-drop-line" style={{top:line}}/>}
-        <div onClickCapture={e=>{
+        <div onMouseDownCapture={e=>{
+          // Opening a reference must leave the primary editor's selection alone.
+          if (e.altKey && e.target instanceof Element && e.target.closest('a[href]')) e.preventDefault()
+        }} onClickCapture={e=>{
+          // Single clicks must leave selection, drag and copy to ProseMirror.
+          if (e.target instanceof HTMLImageElement && (readOnly || e.detail===2)) {
+            e.preventDefault()
+            setImage(e.target)
+            return
+          }
           if (!(e.target instanceof Element)) return
           const a=e.target.closest<HTMLAnchorElement>('a[href]')
-          if (!a || !readOnly && !e.ctrlKey && !e.metaKey) return
-          const target = sourceBlockId(a.getAttribute('href') || '', linkSource)
-          if (target) {
-            e.preventDefault(); jumpTo(target,true)
-          }
+          if (!a || !readOnly && !e.ctrlKey && !e.metaKey && !e.altKey) return
+          const target = referenceTarget(a, props.pageId)
+          if (!target) return
+          const local = target.pageId === props.pageId && target.blockId
+          if (!e.altKey && !local && (e.ctrlKey || e.metaKey || e.shiftKey)) return
+          e.preventDefault()
+          if (!e.altKey && local) jumpTo(local,true)
+          else props.onReference(target,e.altKey)
         }}><EditorContent editor={editor}/></div>
       </div>
     </div>
-    <Outline items={outline} active={active} folded={folded} readOnly={readOnly} open={props.mobileOutline} moving={moving} setMoving={setMoving}
+    <Outline items={outline} active={active} folded={folded} numbered={props.numbered} readOnly={readOnly} open={props.mobileOutline} moving={moving} setMoving={setMoving}
       onClose={props.onCloseOutline} onJump={jump} onMove={move} onFold={fold}/>
-    <input ref={uploader} type="file" hidden multiple aria-label="选择上传文件" onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value='';void queueFiles(files,uploadAt.current??editor?.state.selection.from??1,fileKind.current)}}/>
-    {blockMenu && <div role="menu" className="editor-popup editor-block-menu" style={place(blockMenu.x,blockMenu.y,isHeadingMenu?196:134,182)} onKeyDown={e=>{if (e.key==='Escape')setBlockMenu(null)}}>
+    <input ref={uploader} type="file" hidden multiple disabled={readOnly} aria-label="选择上传文件" onChange={e=>acceptFiles(e.currentTarget)}/>
+    {blockMenu && <div role="menu" className="editor-popup editor-block-menu" style={place(blockMenu.x,blockMenu.y,isHeadingMenu?230:168,194)} onKeyDown={e=>{if (e.key==='Escape')setBlockMenu(null)}}>
       <button role="menuitem" onClick={()=>blockAction('copy')}>创建块副本</button><button role="menuitem" onClick={()=>blockAction('link')}>复制块链接</button>
+      <button role="menuitem" onClick={()=>blockAction('backlinks')}>查看此块的反向引用</button>
       {isHeadingMenu && <><button role="menuitem" onClick={()=>blockAction('fold')}>{folded.has(isHeadingMenu.id)?'展开章节':'折叠章节'}</button><button role="menuitem" onClick={()=>blockAction('move')}>移动整章…</button></>}
       <button role="menuitem" className="ws-danger" onClick={()=>blockAction('delete')}>删除此块</button>
     </div>}
-    {menu && <div className="editor-popup editor-palette" style={place(menu.x,menu.y,Math.min(326,filterChoices(menu.query).length*33+47),230)}>
+    {menu && <div className="editor-popup editor-palette" style={place(menu.x,menu.y,Math.min(326,Math.max(1,items.length)*34+47),230)}>
       {menu.kind==='slash' ? <div className="editor-palette-query">{menu.query?'匹配「'+menu.query+'」':'插入内容块'}</div> :
         <input autoFocus aria-label="搜索内容块" placeholder="搜索内容块…" value={menu.query} onChange={e=>setMenu({...menu,query:e.target.value,selected:0})}
           onKeyDown={e=>{if (editor && actions.current.key(e.nativeEvent,editor.view)) e.preventDefault()}}/>}
-      <div className="editor-options" role="listbox" aria-label="插入内容块">{filterChoices(menu.query).map(([key,label,sign],i)=>
-        <button type="button" key={key} role="option" aria-selected={i===menu.selected} className={'editor-option'+(i===menu.selected?' selected':'')} onMouseDown={e=>e.preventDefault()} onClick={()=>choose(key)}>
-          <b aria-hidden="true">{sign === 'T' || sign.startsWith('H') ? sign : <Icon name={sign} size={18}/>}</b>{label}
-        </button>)}
-        {!filterChoices(menu.query).length && <span>没有匹配的内容块</span>}</div>
+      <div className="editor-options" role="listbox" aria-label="插入内容块">{items.map((id,i)=>{
+        const {icon,label} = commands[id]
+        return <button type="button" key={id} role="option" title={keyHint(id)} aria-selected={i===menu.selected} className={'editor-option'+(i===menu.selected?' selected':'')} onMouseDown={e=>e.preventDefault()} onClick={()=>choose(id)}>
+          <b aria-hidden="true">{icon === 'T' || icon.startsWith('H') ? icon : <Icon name={icon} size={18}/>}</b>{label}
+          {id === 'table' && size && size !== 'invalid' && ` · ${size.cols} 列 ${size.rows} 行`}
+        </button>
+      })}
+        {!items.length && <span>{size === 'invalid' ? '列数和行数均为 1–10，例 2×3' : '没有匹配的内容块'}</span>}</div>
     </div>}
-    {floating && !menu && link===null && !readOnly && <div className="editor-float" role="toolbar" aria-label="选区格式" style={place(floating.x,floating.y,36,119)}>{formatTools(true)}</div>}
-    {link!==null && editor && <div className="editor-shade"><form className="editor-move-modal" role="dialog" aria-label="编辑链接" onSubmit={e=>{
-      e.preventDefault()
-      const url=link.trim()
-      if (url && !validHref(url)) {setNotice('请输入 http、https、邮件地址链接或内部章节链接。');return}
-      const chain=editor.chain().focus().extendMarkRange('link')
-      if (url) { if (editor.state.selection.empty && !editor.isActive('link')) chain.insertContent({type:'text',text:url,marks:[{type:'link',attrs:{href:url}}]}).run(); else chain.setLink({href:url}).run() }
-      else chain.unsetLink().run()
-      setLink(null)
-    }}><h3>编辑链接</h3><label>链接地址<input autoFocus value={link} onChange={e=>setLink(e.target.value)} placeholder="https:// 或 /p/…#b-…"/></label>
-      <div className="editor-modal-actions"><button type="button" onClick={()=>setLink(null)}>取消</button><button className="ws-primary">应用</button></div></form></div>}
+    {floating && !menu && link===null && !readOnly && <div className="editor-float" role="toolbar" aria-label="选区格式" style={place(floating.x,floating.y,39,floatingWidth)}>{formatTools(true)}</div>}
+    {link && editor && !readOnly && <LinkDialog editor={editor} target={link} close={()=>setLink(null)}
+      pageId={props.pageId} userId={props.userId} instanceId={props.instanceId} pages={props.pages} recent={props.recent}/>}
   </div>
 }
 

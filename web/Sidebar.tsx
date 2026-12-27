@@ -36,9 +36,11 @@ type Props = {
   hidden: boolean
   menu: string
   busy: boolean
+  locked: boolean
   setMenu: (menu: string) => void
   closeMobile: () => void
   open: (id: string) => void
+  openToday: () => void
   manage: (type: Modal['type'], page?: Page, parentId?: string) => void
   ancestors: (page: Page) => Page[]
   actionable: (fn: () => Promise<void>) => Promise<void>
@@ -46,8 +48,8 @@ type Props = {
 }
 
 export default function Sidebar({
-  user, livePages, current, recent, mobile, hidden, menu, busy, setMenu,
-  closeMobile, open, manage, ancestors, actionable, pagesList,
+  user, livePages, current, recent, mobile, hidden, menu, busy, locked, setMenu,
+  closeMobile, open, openToday, manage, ancestors, actionable, pagesList,
 }: Props) {
   const [showPages, setShowPages] = useState(true)
   const [collapsed, setCollapsed] = useState<string[]>(() => {
@@ -103,8 +105,9 @@ export default function Sidebar({
           <div
             ref={selectedPage?.id === p.id ? selectedRow : undefined}
             data-ws-menu
-            draggable
+            draggable={!locked}
             onDragStart={(e) => {
+              if (locked) return
               dragged.current = p.id
               e.dataTransfer.setData('application/x-page-id', p.id)
               e.dataTransfer.effectAllowed = 'move'
@@ -115,7 +118,7 @@ export default function Sidebar({
             }}
             onDragOver={(e) => {
               if (
-                !dragged.current ||
+                locked || !dragged.current ||
                 dragged.current === p.id ||
                 ancestors(p).some((a) => a.id === dragged.current)
               )
@@ -128,7 +131,7 @@ export default function Sidebar({
             onDrop={(e) => {
               e.preventDefault()
               const source = livePages.find((item) => item.id === dragged.current)
-              if (source && drop?.id === p.id) void actionable(() => moveTree(source, p, drop.zone))
+              if (!locked && source && drop?.id === p.id) void actionable(() => moveTree(source, p, drop.zone))
               dragged.current = undefined
               setDrop(undefined)
             }}
@@ -158,7 +161,7 @@ export default function Sidebar({
               <PageIcon id={p.id} title={p.title} parent={children} />
               <span>{p.title}</span>
             </button>
-            <span className={'ws-actions ' + (menu === p.id ? 'shown' : '')}>
+            {!locked && <span className={'ws-actions ' + (menu === p.id ? 'shown' : '')}>
               <Tool
                 name="plus"
                 label={'在「' + p.title + '」下新建子页'}
@@ -169,8 +172,8 @@ export default function Sidebar({
                 label={'管理「' + p.title + '」'}
                 click={() => setMenu(menu === p.id ? '' : p.id)}
               />
-            </span>
-            {menu === p.id && (
+            </span>}
+            {!locked && menu === p.id && (
               <PageMenu>
                 <button onClick={() => manage('rename', p)}><Icon name="newPage" />重命名</button>
                 <button onClick={() => manage('move', p)}><Icon name="move" />移动到…</button>
@@ -218,7 +221,7 @@ export default function Sidebar({
           <div className="ws-menu">
             <strong title={user.username}>{user.username}</strong>
             <button onClick={() => manage('settings')}><Icon name="settings" />工作区设置</button>
-            <button onClick={() => manage('exchange')}><Icon name="exchange" />导入与导出</button>
+            {!locked && <button onClick={() => manage('exchange')}><Icon name="exchange" />导入与导出</button>}
             <button onClick={() => manage('logout')}><Icon name="logout" />退出登录</button>
           </div>
         )}
@@ -234,8 +237,9 @@ export default function Sidebar({
           }} />
         <Tool name="clock" label="最近文档" expanded={menu === 'recent'} disabled={!recentPages.length}
           click={() => setMenu(menu === 'recent' ? '' : 'recent')} />
-        <Tool name="import" label="导入文件" click={() => manage('exchange')} />
-        <Tool name="newPage" label="新建页面" click={() => manage('new')} />
+        <Tool name="calendar" label="今日速记" disabled={locked || busy} click={openToday} />
+        <Tool name="import" label="导入文件" disabled={locked} click={() => manage('exchange')} />
+        <Tool name="newPage" label="新建页面" disabled={locked} click={() => manage('new')} />
         {menu === 'recent' && (
           <div className="ws-recents ws-menu">
             <h2>最近文档</h2>
@@ -257,7 +261,7 @@ export default function Sidebar({
         {showPages && <nav aria-label="工作区页面">{tree(null)}</nav>}
       </div>
       <div className="ws-sidebar-foot">
-        <button onClick={() => manage('trash')}>
+        <button disabled={locked} onClick={() => manage('trash')}>
           <Icon name="trash" size={20} />
           回收站
         </button>

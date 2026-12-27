@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
+import documents from '../fixtures/documents.json' with {type:'json'}
 
 const root = new URL('../../dist/', import.meta.url)
 const block = (type, content, attrs) => ({ type, attrs: { id: randomUUID(), ...attrs }, content })
@@ -13,7 +14,7 @@ const rows = Array.from({ length: 200 }, (_, i) =>
 const table = block('table', rows)
 const headings = Array.from({ length: 64 }, (_, i) =>
   block('heading', [{ type: 'text', text: '章节' + i }], { level: 2 }))
-const doc = { type: 'doc', content: [paragraph(''), table, paragraph('尾段'), ...headings] }
+const doc = { type: 'doc', content: [paragraph(''), table, paragraph('尾段'), ...headings, ...documents.current.content] }
 const row = 123
 const cell = value => value.content[1].content[row].content[0].content[0]
 const meta = { id: randomUUID(), title: '输入回归', version: 1, parentId: null, position: 1, deletedAt: null }
@@ -107,6 +108,7 @@ try {
   assert.equal(saves[0].baseVersion, 1)
   assert.equal(cell(saves[0].doc).content[0].text, expected)
   assert.equal(saves[0].doc.content[1].content.length, rows.length)
+  assert.deepEqual(saves[0].doc.content.slice(-documents.current.content.length), documents.current.content)
   console.log('PASS 真实 IndexedDB 离线重载后重放嵌套编辑，恢复连接后只提交一次完整正文')
   for (const i of [40, 3]) {
     const id = headings[i].attrs.id

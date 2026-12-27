@@ -91,7 +91,19 @@ func public(fn handler) http.HandlerFunc {
 		}
 	}
 }
+
+// All workspace endpoints are writer-only by default. Identity, logout and
+// individual share reads explicitly opt in to accepting a reader session.
 func (a *App) handle(fn handler) http.HandlerFunc {
+	return a.signedIn(func(w http.ResponseWriter, r *http.Request) error {
+		if actor(r).Reader {
+			return fail(403, "只读账号仅可查看授权页面")
+		}
+		return fn(w, r)
+	})
+}
+
+func (a *App) signedIn(fn handler) http.HandlerFunc {
 	return public(func(w http.ResponseWriter, r *http.Request) error {
 		user, err := a.authenticate(r)
 		if err != nil {
@@ -115,6 +127,7 @@ func (a *App) routes(web fs.FS) http.Handler {
 		return respond(w, 200, M{"status": "ok"})
 	}))
 	a.registerAuth(api)
+	a.registerSharing(api)
 	a.registerPages(api)
 	a.registerAssets(api)
 	a.registerRetention(api)
@@ -130,7 +143,7 @@ func (a *App) routes(web fs.FS) http.Handler {
 			}
 			limit := int64(16 << 20)
 			switch r.URL.Path {
-			case "/api/setup", "/api/login":
+			case "/api/setup", "/api/login", "/api/sharing/readers":
 				limit = 8192
 			case "/api/assets":
 				limit = a.maxUpload + (1 << 20)
@@ -147,7 +160,12 @@ func (a *App) routes(web fs.FS) http.Handler {
 				return
 			}
 			p := r.URL.Path
-			if p == "/" || p == "/index.html" || strings.HasPrefix(p, "/p/") && validUUID(strings.TrimSuffix(p[3:], "/")) {
+			if strings.HasPrefix(p, "/s/") && validUUID(strings.TrimSuffix(p[3:], "/")) {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Referrer-Policy", "no-referrer")
+				w.Header().Set("X-Frame-Options", "DENY")
+				r.URL.Path = "/"
+			} else if p == "/" || p == "/index.html" || strings.HasPrefix(p, "/p/") && validUUID(strings.TrimSuffix(p[3:], "/")) {
 				w.Header().Set("Cache-Control", "no-cache")
 				r.URL.Path = "/"
 			} else if info, err := fs.Stat(web, strings.TrimPrefix(p, "/")); err != nil || !info.Mode().IsRegular() {

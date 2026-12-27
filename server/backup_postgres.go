@@ -259,6 +259,9 @@ func (a *App) restoreBackup(ctx context.Context, conn *pgx.Conn, id string) erro
 		if tag.RowsAffected() != 1 {
 			return errors.New("恢复库的备份设置不完整")
 		}
+		if err := resetSharing(ctx, tx); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, "DROP SCHEMA thinkflow_restore_in_progress")
 		return err
 	})

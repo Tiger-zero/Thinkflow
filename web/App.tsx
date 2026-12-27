@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { api, HttpError, read, store, type User } from './data'
+import { api, HttpError } from './http'
+import { clearOfflineIdentity, read, store } from './storage'
+import type { User } from './model'
 import { Brand, Tool } from './Controls'
 import { feature } from './feature'
 import writing from './writing.svg?inline'
@@ -12,7 +14,7 @@ const loading = (
 )
 const Workspace = feature('工作区', () => import('./Workspace'), loading)
 
-function Welcome({ children }: { children: ReactNode }) {
+export function Welcome({ children }: { children: ReactNode }) {
   return (
     <main className="ws-login">
       <Brand />
@@ -23,7 +25,9 @@ function Welcome({ children }: { children: ReactNode }) {
     </main>
   )
 }
-function Login({ initialSetup, connected }: { initialSetup: boolean; connected: () => Promise<void> }) {
+export function Login({ initialSetup = false, connected, title = '登录文档工作区' }: {
+  initialSetup?: boolean; connected: () => Promise<void> | void; title?: string
+}) {
   const [error, setError] = useState(''),
     [setup, setSetup] = useState(initialSetup),
     [showPassword, setShowPassword] = useState(false),
@@ -51,8 +55,7 @@ function Login({ initialSetup, connected }: { initialSetup: boolean; connected: 
         setShowPassword(false)
         setError('工作区已初始化，请使用管理员账号登录。')
       } else if (e instanceof HttpError) {
-        setError(e.status === 401 ? '账号或密码有误，请重新输入' :
-          e.status === 429 ? '请求过于频繁，请稍后重试。' : e.message)
+        setError(e.status === 429 ? '请求过于频繁，请稍后重试。' : e.message)
       } else setError('连接中断，请刷新页面确认工作区状态。')
     } finally {
       setBusy(false)
@@ -60,7 +63,7 @@ function Login({ initialSetup, connected }: { initialSetup: boolean; connected: 
   }
   return (
     <Welcome>
-      <h1>{setup ? '创建首个管理员' : '登录文档工作区'}</h1>
+      <h1>{setup ? '创建首个管理员' : title}</h1>
       {setup && (
         <p className="ws-setup-hint" id="setup-tip">
           从 Docker 的 <strong>app</strong> 容器日志中复制「Thinkflow 首次初始化码」。如已配置自定义初始化码，请使用该值。
@@ -101,21 +104,52 @@ function Login({ initialSetup, connected }: { initialSetup: boolean; connected: 
     </Welcome>
   )
 }
+async function endSession(onExit: () => void) {
+  try {
+    await api('logout', 'POST')
+  } catch (error) {
+    if (!(error instanceof HttpError && error.status === 401)) throw error
+  }
+  await clearOfflineIdentity()
+  onExit()
+}
+
+export function ReaderExit({ onExit }: { onExit: () => void }) {
+  const [busy,setBusy] = useState(false)
+  const [failed,setFailed] = useState(false)
+  async function logout() {
+    setBusy(true)
+    try {
+      await endSession(onExit)
+    } catch {
+      setFailed(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <>
+    {failed && <p role="alert">未能退出，请联网重试。</p>}
+    <button type="button" className="ws-primary" disabled={busy} onClick={logout}>退出登录</button>
+  </>
+}
+
+type Session = User & { reader?: boolean }
 export default function App({ prepareOffline }: { prepareOffline: () => void }) {
-  const [user, setUser] = useState<User | null | undefined>(),
+  const [user, setUser] = useState<Session | null | undefined>(),
     [setup, setSetup] = useState(false),
     [failure, setFailure] = useState('')
   const bootstrap = useCallback(async () => {
     setFailure('')
     try {
-      const u = await api<User>('me')
+      const u = await api<Session>('me')
       setSetup(false)
       setUser(u)
+      if (u.reader) return clearOfflineIdentity().catch(() => {})
       prepareOffline()
       await store([['identity', u]]).catch(() => {})
     } catch (e) {
       if (e instanceof HttpError && e.status === 401) {
-        await store([['identity', undefined]]).catch(() => {})
+        await clearOfflineIdentity().catch(() => {})
         try {
           const { required } = await api<{ required: boolean }>('setup')
           setSetup(required)
@@ -143,5 +177,10 @@ export default function App({ prepareOffline }: { prepareOffline: () => void }) 
     )
   if (user === undefined) return loading
   if (!user) return <Login initialSetup={setup} connected={bootstrap} />
-  return <Workspace key={user.id} user={user} signout={() => setUser(null)} />
+  if (user.reader) return <Welcome>
+    <h1>请打开收到的分享链接</h1>
+    <p>当前账号仅可在线阅读已获授权的页面。</p>
+    <ReaderExit onExit={() => setUser(null)} />
+  </Welcome>
+  return <Workspace key={user.id} user={user} signout={() => endSession(() => setUser(null))} />
 }

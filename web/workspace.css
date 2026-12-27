@@ -297,6 +297,17 @@ kbd {
   align-items: center;
 }
 .ws-top-tools { display: flex; align-items: center; gap: 3px }
+.ws-top-tools .ws-protected {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  background: var(--ws-tint);
+  color: var(--ws-active);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.ws-top-tools .ws-protected:hover { background: var(--ws-hover) }
 .ws-top-tools button[aria-pressed=true] {
   color: var(--ws-active);
   background: var(--ws-tint);
@@ -316,8 +327,19 @@ kbd {
   .ws-status.saving svg { animation: rotate 1s linear infinite }
   @keyframes rotate { to { transform: rotate(360deg) } }
 }
+.ws-reading-area {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+/* Reserve the same width while the reference renderer is loading. */
+.ref-panel { flex: 0 0 min(42%, 510px); min-width: 0 }
+@media (max-width: 760px) {
+  .ref-panel { display: none }
+}
 .ws-document {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
   position: relative;
@@ -496,6 +518,9 @@ main.ws-loading, .ws-login { min-height: 100dvh }
   margin-top: 5px;
 }
 .ws-dialog form p { margin: 0 }
+.ws-zone select { max-width: 60%; min-width: 0 }
+.ws-dialog form p, .ws-notice span { overflow-wrap: anywhere }
+.ws-dialog form .ws-preview { margin: 0; max-height: 32vh }
 .ws-list, .ws-results {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -580,6 +605,7 @@ main.ws-loading, .ws-login { min-height: 100dvh }
   .ws-crumb { gap: 3px }
   .ws-parent { max-width: 30% }
   .ws-top-tools { gap: 0 }
+  .ws-protected span { display: none }
 }
 @media (max-width: 900px) {
   .ws-status { padding: 0 3px }
@@ -612,6 +638,7 @@ main.ws-loading, .ws-login { min-height: 100dvh }
   }
   .ws-topbar { height: 48px; gap: 3px; padding: 0 7px }
   .ws-topbar .ws-icon { height: 40px; width: clamp(34px, 10vw, 42px) }
+  .ws-top-tools .ws-protected { height: 40px; width: clamp(34px, 10vw, 42px); justify-content: center }
   .ws-doc-heading { padding-bottom: 18px }
   .ws-crumb:has(strong) > :not(strong) { display: none }
   .ws-crumb strong { font-size: 14px }

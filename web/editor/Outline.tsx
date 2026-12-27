@@ -1,9 +1,10 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { outlineRows, type Chapter } from './sections'
+import { chapterNumbers, outlineRows, type Chapter } from './sections'
 import { Icon } from './icons'
 
 export interface OutlineProps {
   items: Chapter[], active: string, folded: Set<string>, readOnly: boolean, open: boolean,
+  numbered: boolean,
   onClose: () => void, onJump: (id: string) => void, onFold: (id: string) => void,
   onMove: (source: string, target: string, after: boolean) => void,
   moving: string | null, setMoving: (id: string | null) => void,
@@ -51,15 +52,15 @@ function revealChapter(list: HTMLElement) {
 
 type RowProps = Pick<OutlineProps, 'readOnly' | 'onJump' | 'onMove' | 'onFold' | 'setMoving'> & {
   chapter: Chapter, depth: number, active: boolean, folded: boolean,
-  previous?: string, next?: string,
+  previous?: string, next?: string, number?: string,
 }
 
 // A scroll changes the active flag on only two rows.
 const OutlineRow = memo(function OutlineRow({chapter: {id, title}, depth, active, folded, previous, next,
-  readOnly, onJump, onMove, onFold, setMoving}: RowProps) {
+  number, readOnly, onJump, onMove, onFold, setMoving}: RowProps) {
   const toggle = folded ? '展开章节' : '折叠章节'
   return <div className={'editor-outline-row' + (active ? ' active' : '')} data-outline-id={id} style={{paddingLeft: Math.min(4,depth)*9}}>
-    <button type="button" className="editor-outline-link" aria-current={active ? 'location' : undefined} onClick={() => onJump(id)} title={title}>{title}</button>
+    <button type="button" className="editor-outline-link" data-chapter-number={number} aria-current={active ? 'location' : undefined} onClick={() => onJump(id)} title={title}>{title}</button>
     <span className="editor-outline-actions">
       <button type="button" aria-label={toggle} title={toggle} aria-expanded={!folded} onClick={() => onFold(id)}><Icon size={16} name={folded ? 'right' : 'fold'}/></button>
       {!readOnly && <>
@@ -84,6 +85,7 @@ function Outline(p: OutlineProps) {
     return () => observer.disconnect()
   }, [])
   const rows = useMemo(() => outlineRows(p.items, p.folded), [p.items, p.folded])
+  const numbers = useMemo(() => p.numbered ? chapterNumbers(p.items) : undefined, [p.numbered, p.items])
   const source = p.moving && rows.find(row => row.chapter.id === p.moving)
   return <>
     {p.open && <button className="editor-outline-backdrop" aria-label="收起目录" onClick={p.onClose}/>}
@@ -91,7 +93,7 @@ function Outline(p: OutlineProps) {
       <div className="editor-outline-title"><span><Icon name="outline"/>文档大纲</span><button type="button" title="收起大纲" aria-label="收起大纲" onMouseDown={e => e.preventDefault()} onClick={p.onClose}><Icon name="panel"/></button></div>
       {!p.items.length && <p className="editor-outline-empty">添加标题后将在这里显示。</p>}
       <nav ref={nav}>{rows.map(({chapter, depth, siblings, index}) =>
-        <OutlineRow key={chapter.id} chapter={chapter} depth={depth} active={chapter.id === p.active}
+        <OutlineRow key={chapter.id} chapter={chapter} depth={depth} number={numbers?.get(chapter.id)} active={chapter.id === p.active}
           previous={siblings[index-1]?.id} next={siblings[index+1]?.id} folded={p.folded.has(chapter.id)}
           readOnly={p.readOnly} onJump={p.onJump} onMove={p.onMove} onFold={p.onFold} setMoving={p.setMoving}/>
       )}</nav>

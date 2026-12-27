@@ -1,0 +1,20 @@
+.recent-images {
+  display: grid;
+  grid-template-columns: repeat(auto-fill,minmax(112px,1fr));
+  gap: 10px;
+}
+.ws-dialog .recent-images > button { min-width: 0; padding: 6px }
+.recent-images img { display: block; width: 100%; height: 84px; object-fit: contain; background: var(--ws-surface) }
+.recent-images span { display: block; margin-top: 5px; font-size: 13px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.file-recovery { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px }
+.file-recovery span, .ws-dialog:has(.image-zoom) footer span { margin-right: auto; overflow-wrap: anywhere }
+.is-reading .editor-prose img { cursor: zoom-in }
+.ws-dialog:has(.image-zoom) { width: min(1200px,calc(100vw - 24px)) }
+.image-zoom { overflow: auto; max-height: 68dvh; text-align: center; overscroll-behavior: contain }
+.ws-dialog .image-zoom button:not(.ws-icon) { padding: 0; border: 0; cursor: zoom-in; vertical-align: top }
+.image-zoom button[aria-pressed=false] { max-width: 100% }
+.image-zoom button[aria-pressed=false] img { max-height: 68dvh; max-width: 100% }
+.ws-dialog .image-zoom button[aria-pressed=true] { cursor: zoom-out }
+.image-zoom img { display: block }
+.ws-dialog:has(.image-zoom) footer { align-items: center }
+.ws-dialog:has(.image-zoom) footer button { flex-shrink: 0 }

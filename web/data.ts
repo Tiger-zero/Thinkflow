@@ -1,164 +1,20 @@
 import type { Node as EditorNode } from '@tiptap/pm/model'
 import { uuid } from './uuid.js'
-import { remapCopiedHref, type LinkSource } from './links'
 import { applyEdit, matchesEdit, type BlockEdit } from './editor/changes'
-export { uuid }
+import { api, HttpError } from './http'
+import { draftEntries, list, store, type StorageEntry } from './storage'
+import { claimDraft, draftPrefix } from './drafts'
+import { copyDoc } from './document'
+import { snapshotKey } from './snapshot'
+import type { Doc, Draft, Pending, Snapshot, User } from './model'
 
-export type Doc = { type: 'doc'; content: any[] }
-export type Page = {
-  id: string
-  title: string
-  parentId: string | null
-  version: number
-  deletedAt: string | null
-  position: number
-}
-export type Snapshot = Page & { instanceId: string; doc: Doc; outline?: { id: string; level: number; text: string }[] }
-export type User = { id: string; username: string }
-export const emptyDoc = (): Doc => ({ type: 'doc', content: [{ type: 'paragraph' }] })
-export class HttpError extends Error {
-  constructor(
-    public status: number,
-    public data: any,
-  ) {
-    super(data.message || data.error || '请求失败（' + status + '）')
-  }
-}
-export async function api<T = any>(path: string, method = 'GET', data?: any): Promise<T> {
-  const file = data instanceof FormData
-  const response = await fetch('/api/' + path, {
-    method,
-    cache: 'no-store',
-    credentials: 'same-origin',
-    headers: data !== undefined && !file ? { 'Content-Type': 'application/json' } : undefined,
-    body: data === undefined ? undefined : file ? data : JSON.stringify(data),
-  })
-  if (!response.ok) throw new HttpError(response.status, (await response.json().catch(() => null)) ?? {})
-  if (response.status === 204) return {} as T
-  // A truncated success response must never acknowledge a save or a cleanup.
-  return response.json()
-}
-let opened: Promise<IDBDatabase> | undefined
-function db() {
-  if (!opened)
-    opened = new Promise((resolve, reject) => {
-      const req = indexedDB.open('thinkflow-workspace', 1)
-      req.onupgradeneeded = () => req.result.createObjectStore('items')
-      req.onerror = () => {
-        opened = undefined
-        reject(req.error)
-      }
-      req.onsuccess = () => resolve(req.result)
-    })
-  return opened
-}
-// The string key holds a complete checkpoint.
-// Numeric sequence numbers sort compound keys in replay order in IndexedDB.
-function patchKeys(key: string) {
-  return IDBKeyRange.bound([key, 0], [key, Infinity])
-}
-async function loadDrafts(range: IDBKeyRange): Promise<Draft[]> {
-  const database = await db()
-  return new Promise((resolve, reject) => {
-    const tx = database.transaction('items')
-    const items = tx.objectStore('items')
-    const drafts: Draft[] = []
-    const scan = items.openCursor(range)
-    scan.onsuccess = () => {
-      const cursor = scan.result
-      if (!cursor) return
-      const draft: Draft = cursor.value
-      const journal = items.getAll(patchKeys(String(cursor.key)))
-      journal.onsuccess = () => {
-        for (const entry of journal.result) {
-          draft.doc = applyEdit(draft.doc, entry.patch)
-          draft.seq = entry.seq
-          draft.at = entry.at
-        }
-        drafts.push(draft)
-        cursor.continue()
-      }
-    }
-    tx.oncomplete = () => resolve(drafts)
-    tx.onabort = () => reject(tx.error || new Error('读取草稿失败'))
-  })
-}
-export async function read<T>(key: string): Promise<T | undefined> {
-  if (key.includes('/draft/')) return (await loadDrafts(IDBKeyRange.only(key)))[0] as T | undefined
-  const database = await db()
-  return new Promise((resolve, reject) => {
-    const req = database.transaction('items').objectStore('items').get(key)
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
-  })
-}
-export async function list<T>(prefix: string): Promise<T[]> {
-  if (prefix.includes('/draft/')) return await loadDrafts(IDBKeyRange.bound(prefix, prefix + '\uffff')) as T[]
-  const database = await db()
-  return new Promise((resolve, reject) => {
-    const req = database
-      .transaction('items')
-      .objectStore('items')
-      .getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'))
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
-  })
-}
-export async function store(entries: [IDBValidKey, any][]) {
-  const database = await db()
-  return new Promise<void>((resolve, reject) => {
-    const tx = database.transaction('items', 'readwrite')
-    const items = tx.objectStore('items')
-    try {
-      for (const [key, value] of entries) {
-        if (typeof key === 'string' && key.includes('/draft/')) items.delete(patchKeys(key))
-        if (value === undefined) items.delete(key)
-        else items.put(value, key)
-      }
-    } catch (error) {
-      tx.abort()
-      reject(error)
-      return
-    }
-    tx.oncomplete = () => resolve()
-    tx.onabort = () => reject(tx.error || new Error('本机存储不可用'))
-    tx.onerror = () => reject(tx.error)
-  })
-}
-const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
-const tabKey = 'thinkflow-tab'
-export const tab = nav?.type === 'reload' ? sessionStorage.getItem(tabKey) || uuid() : uuid()
-sessionStorage.setItem(tabKey, tab)
+// Keep the existing public API while the writer owns save ordering and conflict decisions.
+export { uuid, api, HttpError, list, store, copyDoc }
+export { read } from './storage'
+export { tab } from './drafts'
+export { emptyDoc } from './document'
+export type { Doc, Draft, Page, Snapshot, User } from './model'
 
-// A live writer owns its draft until the document closes. The browser also releases
-// this lock on a process exit, when sessionStorage may no longer identify the tab.
-async function lockDraft(key: string): Promise<(() => void) | undefined> {
-  return new Promise((resolve, reject) => {
-    navigator.locks.request('thinkflow-workspace/' + key, { ifAvailable: true }, (lock) => {
-      if (!lock) return resolve(undefined)
-      return new Promise<void>((release) => resolve(release))
-    }).catch(reject)
-  })
-}
-
-interface Pending {
-  baseVersion: number
-  baseInstanceId?: string
-  key: string
-  doc: Doc
-  seq: number
-}
-export interface Draft {
-  lockProtected?: boolean
-  baseInstanceId?: string
-  doc: Doc
-  version: number
-  seq: number
-  pending?: Pending
-  at: number
-  session: string
-  title: string
-}
 type Conflict = Pick<Snapshot, 'doc' | 'version' | 'instanceId'>
 type DraftContent = Pick<Draft, 'doc' | 'baseInstanceId' | 'pending'>
 export class Writer {
@@ -193,59 +49,14 @@ export class Writer {
     for (const listener of this.listeners) listener()
   }
   static async open(user: User, page: Snapshot, selected?: string): Promise<Writer> {
-    const prefix = 'thinkflow/' + user.id + '/draft/' + page.id + '/'
-    // A window opened from another tab can inherit its sessionStorage. Without
-    // exclusive locks, only a reload can safely reuse that window's selection.
-    const remembered = navigator.locks || nav?.type === 'reload' ? sessionStorage.getItem(prefix) : null
-    const own = remembered || tab
-    const candidates = await list<Draft>(prefix)
-    const preferred = candidates.find((d) => d.session === (selected || own))
-      || (!selected && candidates.length === 1 ? candidates[0] : undefined)
-    if (selected && !preferred) throw new Error('此草稿已在另一窗口处理，请重新打开页面。')
-    // A browser without Web Locks may be actively writing a
-    // draft without holding a lock. Only copy those across sessions by explicit choice.
-    const canAdopt = preferred && (preferred.session === own || (navigator.locks && preferred.lockProtected))
-    if (canAdopt) {
-      const release = navigator.locks ? await lockDraft(prefix + preferred.session) : () => {}
-      if (release) {
-        try {
-          const draft = await read<Draft>(prefix + preferred.session)
-          if (draft) return new Writer(user, page, draft, preferred.session, release)
-          if (selected) throw new Error('此草稿已在另一窗口处理，请重新打开页面。')
-        } catch (error) {
-          release()
-          throw error
-        }
-        release()
-      } else if (selected) {
-        throw new Error('另一窗口正在编辑此草稿，请关闭该窗口后继续，或将草稿另存为新页。')
-      }
-    }
-    let session = uuid()
-    let release = navigator.locks ? await lockDraft(prefix + session) : () => {}
-    while (!release) {
-      session = uuid()
-      release = await lockDraft(prefix + session)
-    }
-    try {
-      let copy: Draft | undefined
-      if (selected) {
-        const draft = await read<Draft>(prefix + selected)
-        if (!draft) throw new Error('此草稿已在另一窗口处理，请重新打开页面。')
-        copy = { ...draft, session, lockProtected: !!navigator.locks }
-        await store([[prefix + session, copy]])
-      }
-      return new Writer(user, page, copy, session, release)
-    } catch (error) {
-      release()
-      throw error
-    }
+    const { draft, session, release } = await claimDraft(draftPrefix(user.id, page.id), selected)
+    return new Writer(user, page, draft, session, release)
   }
   constructor(
     public user: User,
     public page: Snapshot,
     draft: Draft | undefined,
-    private session: string,
+    readonly session: string,
     private release: () => void,
   ) {
     this.doc = this.initial = draft?.doc || page.doc
@@ -257,7 +68,7 @@ export class Writer {
     this.pending = draft?.pending
     this.dirty = !!draft
     this.status = draft ? '草稿已存本机' : '已保存到服务器'
-    this.draftPrefix = 'thinkflow/' + user.id + '/draft/' + page.id + '/'
+    this.draftPrefix = draftPrefix(user.id, page.id)
     this.key = this.draftPrefix + session
   }
   rememberSession() {
@@ -279,7 +90,7 @@ export class Writer {
       title: this.page.title,
     }
   }
-  private write(entries: [IDBValidKey, any][], fallback?: Draft) {
+  private write(entries: StorageEntry[], fallback?: Draft) {
     // A skipped patch would invalidate subsequent offsets. Repair the entire
     // checkpoint after any failed write, even when later edits were already queued.
     this.writes = this.writes.then(async () => {
@@ -312,13 +123,7 @@ export class Writer {
     const seq = this.seq
     this.status = this.conflict ? '保存版本冲突' : '正在写入本机'
     this.notify()
-    const entries: [IDBValidKey, any][] = []
-    // Bound offline replay time. Starting a draft pins its own base in the same
-    // transaction so another tab refreshing the page cache cannot change it.
-    if (patch && seq % 128 !== 0) {
-      if (base) entries.push([this.key, base])
-      entries.push([[this.key, seq], {seq, at: snapshot.at, patch}])
-    } else entries.push([this.key, snapshot])
+    const entries = draftEntries(this.key, snapshot, base, patch)
     void this.write(entries, snapshot).then(() => {
       if (this.dirty && this.seq === seq && !this.saving && !this.conflict) {
         this.status = this.storageError ? '本地保存失败' : '草稿已存本机'
@@ -426,7 +231,7 @@ export class Writer {
         this.notify()
       }
       await this.write([
-        [this.user.id + '/page/' + this.page.id, this.page],
+        [snapshotKey(this.user.id, this.page.id), this.page],
         [this.key, this.dirty ? this.draft() : undefined],
       ])
     } catch (e) {
@@ -460,28 +265,4 @@ export class Writer {
     this.stop()
     await deletion
   }
-}
-export function copyDoc(doc: Doc, source: LinkSource = {}): Doc {
-  const result = structuredClone(doc)
-  const ids = new Map<string, string>()
-  function walk(node: any, visit: (node: any) => void) {
-    visit(node)
-    node.content?.forEach((c: any) => walk(c, visit))
-  }
-  walk(result, (n) => {
-    if (n.attrs?.id) {
-      const id = uuid()
-      ids.set(String(n.attrs.id).toLowerCase(), id)
-      n.attrs.id = id
-    }
-  })
-  walk(result, (n) => {
-    for (const m of n.marks || []) {
-      if (m.type !== 'link') continue
-      const href = m.attrs?.href
-      if (typeof href !== 'string') continue
-      m.attrs.href = remapCopiedHref(href, ids, source)
-    }
-  })
-  return result
 }

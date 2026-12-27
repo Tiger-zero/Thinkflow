@@ -1,6 +1,6 @@
 import { DOMParser, Slice } from '@tiptap/pm/model'
 import type { EditorView } from '@tiptap/pm/view'
-import { uuid } from '../data'
+import { uuid } from '../uuid.js'
 import { hostedImage } from './schema'
 
 export interface PasteFile {

@@ -1,0 +1,24 @@
+.share-manager, .share-manager form, .share-list ul, .share-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.share-manager :is(p, h3, ul, footer) { margin: 0 }
+.share-manager p, .share-row small, .share-row span {
+  color: var(--ws-secondary);
+  font-size: 13px;
+}
+.share-manager h3 { color: var(--ws-ink) }
+.share-manager footer { align-items: center }
+.share-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 100px;
+  gap: 12px;
+}
+.share-list, .share-total, .share-row + .share-row {
+  border-top: 1px solid var(--ws-line);
+  padding-top: 12px;
+}
+.share-list ul { list-style: none; padding: 8px 0 0 }
+.share-row { gap: 6px }
+.share-row span { margin-right: auto }

@@ -1,11 +1,12 @@
 import type { Node as DocNode } from '@tiptap/pm/model'
 import { Fragment } from '@tiptap/pm/model'
-import { closeHistory } from '@tiptap/pm/history'
+import { dispatchIsolated } from './transactions.ts'
 import { Plugin, PluginKey, TextSelection, type Transaction } from '@tiptap/pm/state'
 import { ReplaceStep } from '@tiptap/pm/transform'
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
 import { uuid } from '../uuid.js'
 import { remapCopiedHref, type LinkSource } from '../links.ts'
+import type { DocNode as StoredNode } from '../model'
 
 export interface Chapter {
   id: string
@@ -35,6 +36,19 @@ export function chapters(doc: DocNode): Chapter[] {
     result.push(item)
   })
   return result
+}
+
+// Number actual siblings before applying folds. A skipped heading level
+// therefore doesn't produce a zero or duplicate a sibling's number.
+export function chapterNumbers(items: readonly Chapter[]) {
+  const labels = new Map<string, string>()
+  const counts = new Map<string | null, number>()
+  for (const {id, parent} of items) {
+    const next = (counts.get(parent) ?? 0) + 1
+    counts.set(parent, next)
+    labels.set(id, (parent ? labels.get(parent) + '.' : '') + next)
+  }
+  return labels
 }
 
 // Build navigation and reorder targets in one pass. A skipped heading level
@@ -75,11 +89,26 @@ export function headingAtLine(headings: readonly HTMLElement[], line: number) {
   return headings[Math.max(0, lo - 1)]
 }
 
+// Search and reference paths use lowercase UUIDs. Historical documents can
+// retain their original casing in both snapshots and the live editor.
+function matchesBlockId(value: unknown, id: string) {
+  return value === id || typeof value === 'string' && value.toLowerCase() === id
+}
+
+export function containsBlock(nodes: StoredNode[], id: string): boolean {
+  const key = id.toLowerCase()
+  function matches(node: StoredNode): boolean {
+    return matchesBlockId(node.attrs?.id,key) || !!node.content?.some(matches)
+  }
+  return nodes.some(matches)
+}
+
 export function blockOffset(doc: DocNode, id: string): number | null {
+  const key = id.toLowerCase()
   let found: number | null = null
   doc.descendants((node, pos) => {
     if (found !== null) return false
-    if (node.attrs.id === id) { found = pos; return false }
+    if (matchesBlockId(node.attrs.id,key)) { found = pos; return false }
     return true
   })
   return found
@@ -97,14 +126,12 @@ export function moveRange(view: EditorView, from: number, to: number, dest: numb
   if (dest >= from && dest <= to) return false
   const { state } = view
   const moved = state.doc.content.cut(from, to)
-  const tr = closeHistory(state.tr)
+  const tr = state.tr
   tr.delete(from, to)
   const position = dest > to ? dest - (to - from) : dest
   tr.insert(position, moved)
   tr.setSelection(TextSelection.near(tr.doc.resolve(position + 1)))
-  view.dispatch(tr)
-  // Both boundaries matter: subsequent typing must not join the move.
-  view.dispatch(closeHistory(view.state.tr))
+  dispatchIsolated(view, tr)
   return true
 }
 
@@ -118,16 +145,21 @@ export function editedTextPath(tr: Transaction): number[] | undefined {
   return Array.from({ length: from.depth }, (_, depth) => from.index(depth))
 }
 
-const foldKey = new PluginKey<{ ids: Set<string>, decorations: DecorationSet }>('chapter-fold')
+type ChapterDisplay = { ids: Set<string>, numbered: boolean }
+const foldKey = new PluginKey<ChapterDisplay & { decorations: DecorationSet }>('chapter-fold')
 
-function foldDecorations(doc: DocNode, ids: Set<string>) {
-  if (!ids.size) return DecorationSet.empty
+function chapterDecorations(doc: DocNode, {ids, numbered}: ChapterDisplay) {
+  if (!ids.size && !numbered) return DecorationSet.empty
   const marks: Decoration[] = []
+  const outline = chapters(doc)
+  const numbers = numbered ? chapterNumbers(outline) : undefined
   let hiddenTo = -1
-  const ranges = new Map(chapters(doc).map(s => [s.start, s.end]))
+  const ranges = new Map(outline.filter(s => ids.has(s.id)).map(s => [s.start, s.end]))
   doc.forEach((node, pos) => {
+    const label = numbers?.get(node.attrs.id)
+    if (label) marks.push(Decoration.node(pos, pos + node.nodeSize, { 'data-chapter-number': label }))
     if (pos < hiddenTo) marks.push(Decoration.node(pos, pos + node.nodeSize, { class: 'editor-fold-hidden' }))
-    if (ids.has(node.attrs.id) && ranges.has(pos)) {
+    if (ranges.has(pos)) {
       hiddenTo = Math.max(hiddenTo, ranges.get(pos)!)
       marks.push(Decoration.node(pos, pos + node.nodeSize, { 'data-folded': 'true' }))
     }
@@ -139,20 +171,23 @@ export function foldPlugin() {
   return new Plugin({
     key: foldKey,
     state: {
-      init: () => ({ ids: new Set<string>(), decorations: DecorationSet.empty }),
+      init: () => ({ ids: new Set<string>(), numbered: false, decorations: DecorationSet.empty }),
       apply(tr, old) {
-        const ids = tr.getMeta(foldKey) as Set<string> | undefined
-        if (!ids && !tr.docChanged) return old
-        if (!ids && old.ids.size && editedTextPath(tr) !== undefined)
-          return { ids: old.ids, decorations: old.decorations.map(tr.mapping, tr.doc) }
-        return { ids: ids ?? old.ids, decorations: foldDecorations(tr.doc, ids ?? old.ids) }
+        const display = tr.getMeta(foldKey) as ChapterDisplay | undefined
+        if (!display && (!tr.docChanged || (!old.numbered && !old.ids.size))) return old
+        if (!display && editedTextPath(tr) !== undefined)
+          return { ...old, decorations: old.decorations.map(tr.mapping, tr.doc) }
+        const current = display ?? old
+        return { ...current, decorations: chapterDecorations(tr.doc, current) }
       },
     },
     props: { decorations(state) { return foldKey.getState(state)?.decorations } },
   })
 }
-export function applyFold(view: EditorView, ids: Set<string>) {
-  view.dispatch(view.state.tr.setMeta(foldKey, ids))
+export function applyFold(view: EditorView, ids: Set<string>, numbered = false) {
+  const current = foldKey.getState(view.state)
+  if (current?.ids === ids && current.numbered === numbered) return
+  view.dispatch(view.state.tr.setMeta(foldKey, { ids, numbered }))
 }
 
 export const pendingKey = new PluginKey<Map<string, number>>('upload-positions')

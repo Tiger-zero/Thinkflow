@@ -168,4 +168,34 @@ func TestAssetUploadLimitsAndPrivacy(t *testing.T) {
 	if w := get(other.cookie); w.Code != 404 {
 		t.Fatal("cross-account asset access", w.Code)
 	}
+	// A second tab may have signed into another account, or a new site
+	// could have replaced this one at the same origin.
+	var user, instance string
+	if err := a.db.QueryRow(t.Context(), "SELECT user_id,"+instanceField+" FROM auth_sessions WHERE token_hash=$1", sessionDigest(first.cookie.Value)).Scan(&user, &instance); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"POST", "HEAD"} {
+		path := "/api/assets"
+		if method == "HEAD" {
+			path += "/" + asset.ID
+		}
+		for _, headers := range []struct{ user, instance string }{{uuid.NewString(), instance}, {user, uuid.NewString()}, {user, instance}} {
+			r := httptest.NewRequest(method, path, nil)
+			r.AddCookie(first.cookie)
+			r.Header.Set("X-Thinkflow-User", headers.user)
+			r.Header.Set("X-Thinkflow-Instance", headers.instance)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			want := 409
+			if headers.user == user && headers.instance == instance {
+				want = 200
+				if method == "POST" {
+					want = 400 // No multipart body. Identity checks run before upload.
+				}
+			}
+			if w.Code != want {
+				t.Fatalf("%s %s = %d want %d", method, path, w.Code, want)
+			}
+		}
+	}
 }

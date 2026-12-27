@@ -91,6 +91,25 @@ test('首批失败不阻塞下一批，手动重试只补回失败项', async t 
   assert.equal(requests.length, 3)
 })
 
+test('窄屏只读时保留已接收的在途上传，下一份文件回到宽屏后手动重试', async t => {
+  const { page, editor, api, button, release, requests, verify, source } = await fixture(t)
+  await page.setViewportSize({width:390,height:780})
+  const reader = page.locator('.ws-document .tiptap[contenteditable=false]')
+  await reader.waitFor()
+  release()
+  const retry = button('重试')
+  await reader.getByAltText(first.name).waitFor()
+  await page.locator('.ws-status').getByText('已保存到服务器',{exact:true}).waitFor({state:'attached'})
+  assert(await retry.isDisabled())
+  assert.equal((await api('pages/'+source.id)).version,2)
+  await page.setViewportSize({width:1366,height:850})
+  await editor.waitFor()
+  assert.equal(requests.length,1)
+  await retry.click()
+  await verify()
+  assert.equal(requests.length,2)
+})
+
 test('切换页面后上传响应不写入新页，原页保留两份待传文件', async t => {
   const { page, editor, pending, api, release, requests, source, other } = await fixture(t)
   async function open({ title, id }) {

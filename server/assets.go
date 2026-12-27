@@ -27,8 +27,17 @@ func syncDir(dir string) error {
 }
 
 func (a *App) registerAssets(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/assets", a.handle(a.uploadAsset))
-	mux.HandleFunc("GET /api/assets/{id}", a.handle(a.getAsset))
+	scoped := func(fn handler) http.HandlerFunc {
+		return a.handle(func(w http.ResponseWriter, r *http.Request) error {
+			scope := requestScope{BaseInstanceID: r.Header.Get("X-Thinkflow-Instance"), BaseUserID: r.Header.Get("X-Thinkflow-User")}
+			if err := scope.verify(r.Context(), a.db, actorID(r)); err != nil {
+				return err
+			}
+			return fn(w, r)
+		})
+	}
+	mux.HandleFunc("POST /api/assets", scoped(a.uploadAsset))
+	mux.HandleFunc("GET /api/assets/{id}", scoped(a.getAsset))
 }
 
 var assetType = regexp.MustCompile(`^[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+$`)
@@ -95,23 +104,38 @@ func (a *App) uploadAsset(w http.ResponseWriter, r *http.Request) error {
 		if err := syncDir(a.assetDir); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `INSERT INTO assets(owner_id,name,mime,size,sha256) VALUES($1,$2,$3,$4,$5) RETURNING id`, ownerID(r), name, kind, size, sha).Scan(&id)
+		return tx.QueryRow(ctx, `INSERT INTO assets(owner_id,name,mime,size,sha256) VALUES($1,$2,$3,$4,$5) RETURNING id`, actorID(r), name, kind, size, sha).Scan(&id)
 	})
 	if err != nil {
 		return err
 	}
 	return respond(w, 201, M{"id": id, "name": name, "mime": kind})
 }
+
+type assetFile struct {
+	name, kind, sha string
+	size            int64
+}
+
+func (f *assetFile) scan(row pgx.Row) error {
+	return row.Scan(&f.name, &f.kind, &f.sha, &f.size)
+}
+
 func (a *App) getAsset(w http.ResponseWriter, r *http.Request) error {
-	var name, kind, sha string
-	var size int64
-	err := a.db.QueryRow(r.Context(), "SELECT name,mime,sha256,size FROM assets WHERE id=$1 AND owner_id=$2", r.PathValue("id"), ownerID(r)).Scan(&name, &kind, &sha, &size)
+	var asset assetFile
+	err := asset.scan(a.db.QueryRow(r.Context(), "SELECT name,mime,sha256,size FROM assets WHERE id=$1 AND owner_id=$2", r.PathValue("id"), actorID(r)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fail(404, "附件不存在")
 	}
 	if err != nil {
 		return err
 	}
+	return a.serveAsset(w, r, asset)
+}
+
+// Authorization and auditing finish before opening or streaming the file.
+func (a *App) serveAsset(w http.ResponseWriter, r *http.Request, asset assetFile) error {
+	name, kind, sha, size := asset.name, asset.kind, asset.sha, asset.size
 	f, err := os.Open(assetPath(a.assetDir, sha))
 	if err != nil {
 		return err

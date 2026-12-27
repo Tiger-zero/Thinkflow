@@ -207,6 +207,11 @@ func (a *App) serve(ctx context.Context, web fs.FS) error {
 	var wg sync.WaitGroup
 	wg.Go(func() { a.runRetention(workers) })
 	wg.Go(func() { a.runBackups(workers) })
+	wg.Go(func() {
+		if err := a.backfillPageLinks(workers); err != nil && workers.Err() == nil {
+			log.Printf("反向引用索引未完成，请执行 thinkflow reindex 重建 (%T)", err)
+		}
+	})
 	done := make(chan error, 1)
 	go func() { done <- app.Serve(tcp) }()
 	log.Printf("Thinkflow Go 服务已启动 %s", tcp.Addr())

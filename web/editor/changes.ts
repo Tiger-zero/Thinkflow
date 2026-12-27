@@ -1,9 +1,9 @@
 import type { Node as PMNode } from '@tiptap/pm/model'
-import type { Doc } from '../data'
+import type { Doc, DocNode } from '../model'
 
 // The path identifies the parent of a contiguous splice. Plain typing inside
 // a list or table replaces just the text block, not the whole list or table.
-export type BlockEdit = { path?: number[]; from: number; removed: number; blocks: any[] }
+export type BlockEdit = { path?: number[]; from: number; removed: number; blocks: DocNode[] }
 
 export function blockEdit(before: PMNode, after: PMNode, textPath?: number[]): BlockEdit | undefined {
   if (textPath) {
@@ -34,8 +34,9 @@ export function matchesEdit(doc: Doc, before: PMNode, edit: BlockEdit): boolean 
   for (const i of edit.path ?? []) {
     if (blocks.length !== parent.childCount) return false
     parent = parent.child(i)
-    if (blocks[i].attrs?.id !== parent.attrs.id || !Array.isArray(blocks[i].content)) return false
-    blocks = blocks[i].content
+    const branch = blocks[i]
+    if (branch.attrs?.id !== parent.attrs.id || !Array.isArray(branch.content)) return false
+    blocks = branch.content
   }
   if (blocks.length !== parent.childCount) return false
   const end = Math.min(blocks.length, edit.from + edit.removed + 1)
@@ -48,11 +49,11 @@ export function matchesEdit(doc: Doc, before: PMNode, edit: BlockEdit): boolean 
 // Keep in-flight requests and previous checkpoints immutable. Only the
 // ancestors on the edited branch need new arrays.
 export function applyEdit(doc: Doc, { path = [], from, removed, blocks }: BlockEdit): Doc {
-  function splice(content: any[], depth: number): any[] {
+  function splice(content: DocNode[], depth: number): DocNode[] {
     if (depth < path.length) {
       const next = content.slice()
       const i = path[depth], parent = content[i]
-      next[i] = { ...parent, content: splice(parent.content, depth + 1) }
+      next[i] = { ...parent, content: splice(parent.content!, depth + 1) }
       return next
     }
     if (removed === 1 && blocks.length === 1) {

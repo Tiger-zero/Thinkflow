@@ -219,16 +219,21 @@ func TestPageAttachmentOwnershipAndHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	block := uuid.NewString()
+	link := M{"type": "paragraph", "content": []M{{"type": "text", "text": "图片链接", "marks": []M{{"type": "link", "attrs": M{"href": "/api/assets/" + asset}}}}}}
 	doc := M{"type": "doc", "content": []M{
 		{"type": "image", "attrs": M{"id": block, "assetId": asset, "src": "/api/assets/" + asset}},
-		{"type": "paragraph", "content": []M{{"type": "text", "text": "图片链接", "marks": []M{{"type": "link", "attrs": M{"href": "/api/assets/" + asset}}}}}},
+		link,
 	}}
 	body := M{"title": "图片", "doc": doc}
 	other.call(t, "POST", "pages", body, 400)
+	other.call(t, "POST", "pages", M{"title": "链接", "doc": M{"type": "doc", "content": []M{link}}}, 400)
 	snapshot := parsePageResult[pageSnapshot](t, c.call(t, "POST", "pages", body, 201))
 	c.call(t, "POST", "pages", body, 400) // Block ID already belongs to the first page.
 	other.call(t, "POST", "pages", M{"title": "子页面", "parentId": snapshot.ID}, 400)
 	c.call(t, "PUT", "pages/"+snapshot.ID+"/content", M{"key": "remove", "baseVersion": 1, "baseInstanceId": snapshot.InstanceID, "doc": json.RawMessage(defaultDoc)}, 200)
+	if count, err := a.reindex(t.Context()); err != nil || count != 1 {
+		t.Fatalf("reindex: %d pages, error %v", count, err)
+	}
 	var count, version int
 	if err := a.db.QueryRow(t.Context(), "SELECT count(*),min(version) FROM version_assets WHERE page_id=$1 AND asset_id=$2", snapshot.ID, asset).Scan(&count, &version); err != nil || count != 1 || version != 1 {
 		t.Fatalf("attachment links: %d v%d %v", count, version, err)
@@ -236,4 +241,32 @@ func TestPageAttachmentOwnershipAndHistory(t *testing.T) {
 	if got := parsePageResult[[]pageMeta](t, c.call(t, "GET", "pages", nil, 200)); len(got) != 1 || got[0].Version != 2 {
 		t.Fatal(got)
 	}
+}
+
+func TestPageIndexConflictRollsBackSave(t *testing.T) {
+	a := testApp(t)
+	c := newPagesClient(t, a)
+	body := func(id, text string) M {
+		return M{"type": "doc", "content": []M{{
+			"type": "paragraph", "attrs": M{"id": id}, "content": []M{{"type": "text", "text": text}},
+		}}}
+	}
+	first, second := uuid.NewString(), uuid.NewString()
+	source := parsePageResult[pageSnapshot](t, c.call(t, "POST", "pages", M{"title": "甲", "doc": body(first, "接线说明")}, 201))
+	c.call(t, "POST", "pages", M{"title": "乙", "doc": body(second, "配件清单")}, 201)
+	path := "pages/" + source.ID
+	// The old block is removed before the conflicting insert. Both operations
+	// have to roll back without consuming the save key or changing the head.
+	request := M{"baseVersion": 1, "baseInstanceId": source.InstanceID, "key": "retry", "doc": body(second, "误写")}
+	c.call(t, "PUT", path+"/content", request, 400)
+	got := parsePageResult[pageSnapshot](t, c.call(t, "GET", path, nil, 200))
+	if got.Version != 1 || !bytes.Contains(got.Doc, []byte("接线说明")) {
+		t.Fatalf("failed save changed snapshot: v%d %s", got.Version, got.Doc)
+	}
+	hits := parsePageResult[[]searchHit](t, c.call(t, "GET", "search?q="+url.QueryEscape("接线说明"), nil, 200))
+	if len(hits) != 1 || hits[0].PageID != source.ID || hits[0].BlockID == nil || *hits[0].BlockID != first {
+		t.Fatalf("failed save changed search results: %+v", hits)
+	}
+	request["doc"] = body(first, "接线修订")
+	c.call(t, "PUT", path+"/content", request, 200)
 }

@@ -1,0 +1,49 @@
+.shared-reader > header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px clamp(14px, 3vw, 40px);
+  border-bottom: 1px solid var(--ws-line);
+}
+.shared-reader .reader-name {
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ws-secondary);
+}
+.shared-reader header .ws-primary {
+  flex: none;
+  padding: 6px 10px;
+  color: var(--ws-secondary);
+  background: var(--ws-surface);
+}
+.shared-reader header .ws-primary:enabled:hover { background: var(--ws-hover) }
+.shared-reader article {
+  max-width: var(--ws-page-width);
+  width: calc(100% - 40px);
+  margin: clamp(32px, 6vw, 72px) auto 20vh;
+  overflow-wrap: anywhere;
+}
+.reader-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 13px;
+  color: var(--ws-secondary);
+}
+.reader-info strong { color: var(--ws-active) }
+.shared-reader .editor-file::before { content: '下载'; color: var(--ws-secondary) }
+.shared-reader article > h1 {
+  margin: 12px 0 28px;
+  font-size: clamp(26px, 4vw, 36px);
+  line-height: 1.35;
+}
+.shared-reader .ws-preview {
+  padding: 0;
+  margin: 0;
+  max-height: none;
+  background: none;
+  border-radius: 0;
+}

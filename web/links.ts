@@ -7,6 +7,28 @@ const page = new RegExp('^/p/(' + uuid + ')(?:#b-(' + uuid + '))?$')
 const anchor = new RegExp('^#b-(' + uuid + ')$')
 const assetPath = new RegExp('^/api/assets/(' + uuid + ')$')
 
+export function pagePath(pageId: string, blockId?: string | null): string {
+  return '/p/' + pageId + (blockId ? '#b-' + blockId : '')
+}
+
+export function referenceHref(sourcePageId: string, targetPageId: string, blockId?: string | null): string {
+  if (!isId(targetPageId) || (blockId != null && !isId(blockId))) throw Error('引用目标 ID 无效。')
+  const target = targetPageId.toLowerCase()
+  if (blockId && sourcePageId.toLowerCase() === target) return '#b-' + blockId.toLowerCase()
+  return pagePath(target, blockId?.toLowerCase())
+}
+
+// Only literal relative references identify a target without knowing the site of origin.
+export function parseReference(href: string, sourcePageId: string): { pageId: string, blockId?: string } | undefined {
+  const match = page.exec(href)
+  if (match) {
+    const pageId = match[1].toLowerCase()
+    return match[2] ? { pageId, blockId: match[2].toLowerCase() } : { pageId }
+  }
+  const fragment = anchor.exec(href)
+  if (fragment && isId(sourcePageId)) return { pageId: sourcePageId.toLowerCase(), blockId: fragment[1].toLowerCase() }
+}
+
 export function localAssetId(href: string): string | undefined {
   return assetPath.exec(href)?.[1].toLowerCase()
 }

@@ -3,11 +3,81 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 )
+
+func TestDocumentIndexFromStoredSnapshot(t *testing.T) {
+	const file = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const linked = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	raw := json.RawMessage(`{"type":"doc","content":[
+		{"type":"table","content":[{"type":"tableRow","content":[{"type":"tableCell","content":[
+			{"type":"paragraph","content":[
+				{"type":"text","text":"接线","marks":[{"type":"link","attrs":{"href":"/api/assets/` + linked + `"}}]},
+				{"type":"hardBreak"},
+				{"type":"text","text":"说明","marks":[{"type":"link","attrs":{"href":"https://example.org/api/assets/cccccccc-cccc-4ccc-8ccc-cccccccccccc"}}]}
+			]}
+		]}]}]},
+		{"type":"image","attrs":{"src":"/api/assets/` + strings.ToUpper(file) + `","alt":"配图","name":"文件名"}},
+		{"type":"attachment","attrs":{"assetId":"` + file + `","alt":"","name":"附件","title":"标题"}}
+	]}`)
+	saved, err := inspectDocument(raw, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := inspectDocument(saved.raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(saved.index.blocks, rebuilt.index.blocks) || !slices.Equal(saved.index.assets, rebuilt.index.assets) {
+		t.Fatal("rebuilding the stored snapshot changed the index")
+	}
+	want := []string{"", "", "", "接线\n说明", "配图", "附件"}
+	if len(rebuilt.index.blocks) != len(want) {
+		t.Fatalf("blocks: %+v", rebuilt.index.blocks)
+	}
+	for i, body := range want {
+		if got := rebuilt.index.blocks[i].Body; got != body {
+			t.Errorf("block %d: got %q, want %q", i, got, body)
+		}
+	}
+	if !slices.Equal(rebuilt.index.assets, []string{linked, file}) {
+		t.Fatalf("expected only distinct local assets in document order, got %v", rebuilt.index.assets)
+	}
+}
+
+func TestInvalidMarksDoNotYieldAssetReference(t *testing.T) {
+	asset := uuid.NewString()
+	marks := []editorMark{
+		{Type: "link", Attrs: M{"href": "/api/assets/" + asset}},
+		{Type: "code"},
+	}
+	if target, err := validateMarks(marks); err == nil || target != (linkTarget{}) {
+		t.Fatalf("invalid marks yielded target %+v, error %v", target, err)
+	}
+}
+
+func TestDocumentProjectsLinksWithoutDuplicatingRuns(t *testing.T) {
+	page, block, src := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	href := "/p/" + page
+	p := linkParagraph(src, linkText("一", href), linkText("二", "/p/"+strings.ToUpper(page)), linkText("三", href+"#b-"+block),
+		linkText("四", "#b-"+block), linkText("五", "https://example.com"+href))
+	raw, err := json.Marshal(editorNode{Type: "doc", Content: []editorNode{p}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := inspectDocument(raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links := doc.index.links
+	if len(links) != 2 || links[0] != (pageLink{src, page, ""}) || links[1] != (pageLink{src, page, block}) {
+		t.Fatalf("unexpected links: %+v", links)
+	}
+}
 
 func TestDocumentBlocksLinksAndOutline(t *testing.T) {
 	file := uuid.NewString()
@@ -27,17 +97,17 @@ func TestDocumentBlocksLinksAndOutline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(d.blocks) != 5 || d.blocks[1].Body != "" || d.blocks[2].Body != "引用标题" || d.blocks[4].Body != "附件" {
-		t.Fatal(d.blocks)
+	if len(d.index.blocks) != 5 || d.index.blocks[1].Body != "" || d.index.blocks[2].Body != "引用标题" || d.index.blocks[4].Body != "附件" {
+		t.Fatal(d.index.blocks)
 	}
-	if len(d.assets) != 1 || d.assets[0] != file {
-		t.Fatal(d.assets)
+	if len(d.index.assets) != 1 || d.index.assets[0] != file {
+		t.Fatal(d.index.assets)
 	}
 	if _, err := inspectDocument(d.raw, false); err != nil {
 		t.Fatal("assigned IDs were not persisted", err)
 	}
 	outline, err := pageOutline(d.raw)
-	if err != nil || len(outline) != 1 || outline[0].ID != d.blocks[0].ID || outline[0].Level != 2 || outline[0].Text != "标题\n说明" {
+	if err != nil || len(outline) != 1 || outline[0].ID != d.index.blocks[0].ID || outline[0].Level != 2 || outline[0].Text != "标题\n说明" {
 		t.Fatalf("outline %+v: %v", outline, err)
 	}
 }
