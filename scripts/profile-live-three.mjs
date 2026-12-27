@@ -17,12 +17,26 @@ async function json(request) {
   return response.json()
 }
 
-// Only retain message counts, times and a rejection flag. Stateless version
+// Only retain counts, timings and a rejection flag. Stateless version
 // notifications without a user are broadcasts after a successful checkpoint.
 function sockets() {
   window.checkpoints = []
   window.updates = 0
   window.WebSocket = class extends WebSocket {
+    send(data) {
+      const p = window.probe
+      // The room is two UUIDs and a colon (one-byte length prefix). Inspect
+      // only the Sync/Update header, never the room, token or Yjs payload.
+      if (!p?.start.length || !(data instanceof Uint8Array) || data[0] >= 128 ||
+          data[1 + data[0]] !== 0 || data[2 + data[0]] !== 2) return super.send(data)
+      const bytes = this.bufferedAmount
+      const at = performance.timeOrigin + performance.now()
+      super.send(data)
+      // Hocuspocus drains all pending local updates into one frame.
+      if (p.sent.length >= p.local.length) p.unmatched = true
+      const frame = p.outgoing.push({at, bytes})
+      while (p.sent.length < p.local.length) p.sent.push(frame)
+    }
     constructor(...args) {
       super(...args)
       window.socket = this
@@ -46,6 +60,7 @@ function sockets() {
         if (update) window.updates++
         if (update || (type === 8 && uint() === 1))
           window.lastCommit = performance.timeOrigin + performance.now()
+        window.incoming = update && window.probe ? window.probe.incoming.push(window.lastCommit) : null
         if (type !== 5) return
         const length = uint()
         const message = JSON.parse(new TextDecoder().decode(data.subarray(i, i + length)))
@@ -62,7 +77,26 @@ function sockets() {
 function observe(host, {offset, seed, chars, writer}) {
   const now = () => performance.timeOrigin + performance.now()
   const bar = document.querySelector('.live-bar')
-  const probe = window.probe = {start:[], visible:[[],[],[]], ack:0, invalid:false}
+  const probe = window.probe = {start:[], visible:[[],[],[]], ack:0, invalid:false,
+    local:[], sent:[], outgoing:[], incoming:[], received:[[],[],[]], unmatched:false}
+  const {state} = host.editor.view
+  const {doc} = state.plugins.find(p => p.key.startsWith('y-sync$')).getState(state).binding
+  // This listener runs after the provider has synchronously applied the frame.
+  window.socket.addEventListener('message', () => { window.incoming = null })
+  window.socket.addEventListener('close', () => { probe.unmatched = true })
+  let projected
+  doc.on('update', (_bytes, _origin, _doc, tx) => {
+    if (tx.local) {
+      if (!probe.start.length) return
+      probe.local.push(now())
+      if (probe.local.length !== probe.start.length) probe.unmatched = true
+      return
+    }
+    // An echo with no Yjs change must not stamp a later DOM mutation. The
+    // synchronous PM projection queues its observer before this microtask.
+    projected = window.incoming
+    queueMicrotask(() => { projected = null })
+  })
   host.addEventListener('beforeinput', event => {
     probe.start.push(now())
     if (event.data !== chars[writer]) probe.invalid = true
@@ -76,9 +110,27 @@ function observe(host, {offset, seed, chars, writer}) {
       const text = host.children[offset + i]?.textContent ?? ''
       const n = text.length - seed.length
       if (n < times.length || text !== seed + chars[i].repeat(n)) probe.invalid = true
-      while (times.length < n) times.push(at)
+      while (times.length < n) {
+        if (i !== writer) probe.received[i].push(projected ?? null)
+        times.push(at)
+      }
     })
   }).observe(host, {subtree:true, childList:true, characterData:true})
+}
+
+function stages(probes, writer, index) {
+  const p = probes[writer], start = p.start[index]
+  const sendFrame = !p.unmatched && p.sent.length === p.start.length ? p.sent[index] : null
+  const sent = sendFrame && p.outgoing[sendFrame-1]
+  const peers = probes.filter((_,i) => i !== writer)
+  const receiveFrames = peers.map(peer => peer.received[writer][index])
+  return {
+    local:sent ? p.local[index] - start : null,
+    send:sent ? sent.at - start : null,
+    sendFrame, bufferedBytes:sent?.bytes ?? null, receiveFrames,
+    apply:peers.map((peer,i) => receiveFrames[i]
+      ? peer.visible[writer][index] - peer.incoming[receiveFrames[i]-1] : null),
+  }
 }
 
 let stage = 'setup'
@@ -180,8 +232,17 @@ try {
   }
   const burst = await settle()
   metrics.burst = begin.flatMap((n,i) => Array.from({length:keys}, (_,k) => ({
-    ...sample(burst,i,n+k), gap:k ? burst[i].start[n+k] - burst[i].start[n+k-1] : null,
+    ...sample(burst,i,n+k), ...stages(burst,i,n+k),
+    gap:k ? burst[i].start[n+k] - burst[i].start[n+k-1] : null,
   })))
+  if (metrics.burst.some(row => row.send === null || row.apply.includes(null))) {
+    const zero = Math.min(...burst.map((p,i) => p.start[begin[i]]))
+    const relative = t => t - zero
+    metrics.timeline = burst.map(p => ({
+      input:p.start.map(relative), local:p.local.map(relative), sent:p.outgoing.map(f => relative(f.at)),
+      received:p.incoming.map(relative), visible:p.visible.map(a => a.map(relative)),
+    }))
+  }
   const times = metrics.burst.map(row => row.both).sort((a,b) => a-b)
   metrics.burstP95 = times[Math.ceil(times.length * 0.95)-1]
   await mark()
