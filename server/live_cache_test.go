@@ -139,6 +139,24 @@ func TestLiveCacheFifthRoom(t *testing.T) {
 // Page locks order writes, but the caller may be descheduled between the
 // database commit and publishing its index.
 func TestLiveCacheDelayedPublication(t *testing.T) {
+	// The oversized write committed before the next writer acquired the
+	// page lock, but its callback runs after the next transaction ends.
+	for _, committed := range []bool{false, true} {
+		cache := &collaboration{}
+		blocks := []indexedBlock{{Body: "x"}}
+		cache.stageIndex(roomIndex{room: "r", seq: 1, blocks: blocks})(true)
+		cache.stageIndex(roomIndex{room: "other", seq: 1, blocks: blocks})(true)
+		oversized := cache.stageIndex(roomIndex{room: "r", seq: 2})
+		cache.stageIndex(roomIndex{room: "r", seq: 3, blocks: blocks})(committed)
+		oversized(true)
+		if cache.previousIndex("r", 1) != nil || cache.previousIndex("r", 2) != nil {
+			t.Fatalf("late oversized commit retained stale index (later commit=%t)", committed)
+		}
+		if (cache.previousIndex("r", 3) != nil) != committed || cache.previousIndex("other", 1) == nil {
+			t.Fatalf("wrong surviving indexes (later commit=%t)", committed)
+		}
+	}
+
 	c := &collaboration{}
 	begin := func(seq int64) func(bool) {
 		return c.stageIndex(roomIndex{room: "r", seq: seq, blocks: []indexedBlock{{Body: "x"}}})

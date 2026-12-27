@@ -40,10 +40,13 @@ func (c *collaboration) stageIndex(next roomIndex) func(bool) {
 	return func(committed bool) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if c.staged[next.room] != &next {
-			return
+		if c.staged[next.room] == &next {
+			delete(c.staged, next.room)
+		} else {
+			// The later writer may have rolled back. A superseded commit
+			// still invalidates older indexes but must never publish its own.
+			next.blocks = nil
 		}
-		delete(c.staged, next.room)
 		if committed {
 			c.rememberIndex(next)
 		}
@@ -71,7 +74,7 @@ func (c *collaboration) rememberIndex(next roomIndex) {
 		}
 	}
 	if next.blocks == nil {
-		return // oversized snapshot displaced its predecessor
+		return // oversized or superseded snapshot
 	}
 	if len(c.indexes) >= 4 {
 		c.indexes = slices.Delete(c.indexes, 0, 1)
