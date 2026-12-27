@@ -15,6 +15,7 @@ import { Icon } from './editor/icons'
 import './editor/editor.css'
 
 interface Props {
+  pageId: string,
   title: string,
   desktopOutline: boolean, mobileOutline: boolean, onCloseOutline: () => void,
   initialOutline?: {id:string, level:number, text:string}[],
@@ -532,7 +533,9 @@ function Editor(props: Props) {
       void copyBlockLink(blockMenu.id)
     } else if (action==='copy' || action==='delete') {
       const tr = closeHistory(editor.state.tr)
-      if (action==='copy') tr.insert(pos+node.nodeSize, duplicateFragment(Fragment.from(node)))
+      if (action==='copy') tr.insert(pos+node.nodeSize, duplicateFragment(Fragment.from(node), {
+        pageId: props.pageId, origin: location.origin,
+      }))
       else tr.deleteRange(pos, pos+node.nodeSize)
       editor.view.dispatch(tr)
       editor.view.dispatch(closeHistory(editor.state.tr))

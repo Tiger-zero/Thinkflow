@@ -5,6 +5,7 @@ import { Plugin, PluginKey, TextSelection, type Transaction } from '@tiptap/pm/s
 import { ReplaceStep } from '@tiptap/pm/transform'
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
 import { uuid } from '../uuid.js'
+import { remapCopiedHref, type LinkSource } from '../links.ts'
 
 export interface Chapter {
   id: string
@@ -174,10 +175,10 @@ export function uploadPositions() {
 }
 
 // Used for duplicating a block, including links between nodes in the copy.
-export function duplicateFragment(fragment: Fragment) {
+export function duplicateFragment(fragment: Fragment, source: LinkSource = {}) {
   const ids = new Map<string, string>()
   fragment.descendants(node => {
-    if (node.attrs.id) ids.set(node.attrs.id, uuid())
+    if (node.attrs.id) ids.set(node.attrs.id.toLowerCase(), uuid())
   })
   function copy(content: Fragment): Fragment {
     const nodes: DocNode[] = []
@@ -185,13 +186,11 @@ export function duplicateFragment(fragment: Fragment) {
       const marks = node.marks.map(mark => {
         if (mark.type.name !== 'link') return mark
         const href = String(mark.attrs.href || '')
-        const hash = href.lastIndexOf('#b-')
-        if (hash < 0) return mark
-        const id = ids.get(href.slice(hash + 3))
-        return id ? mark.type.create({ ...mark.attrs, href: '#b-' + id }) : mark
+        const mapped = remapCopiedHref(href, ids, source)
+        return mapped === href ? mark : mark.type.create({ ...mark.attrs, href: mapped })
       })
       nodes.push(node.isText ? node.mark(marks) : node.type.create(
-        node.attrs.id ? { ...node.attrs, id: ids.get(node.attrs.id) } : node.attrs,
+        node.attrs.id ? { ...node.attrs, id: ids.get(node.attrs.id.toLowerCase()) } : node.attrs,
         copy(node.content), marks,
       ))
     })

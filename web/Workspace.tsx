@@ -696,6 +696,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
           <main className="ws-document" aria-busy={loading}>
             <Editor
               key={active.page.id + '-' + active.initialKey}
+              pageId={active.page.id}
               title={current.title}
               content={active.initial}
               desktopOutline={desktopOutline}

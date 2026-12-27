@@ -15,7 +15,7 @@ const schema=new Schema({nodes:{
   heading:{group:'block',content:'inline*',attrs:{...attrs,level:{default:1}}},
   image:{group:'block',attrs:{...attrs,assetId:{default:null}}},
   table:{group:'block',content:'block+',attrs},
-},marks:{link:{attrs:{href:{}}}}})
+},marks:{link:{attrs:{href:{}}},bold:{}}})
 const text=(type,id,value,extra={})=>schema.node(type,{id,...extra},value ? schema.text(value):undefined)
 const heading=(id,level,title)=>text('heading',id,title,{level})
 const manual = schema.node('doc',null,[
@@ -62,15 +62,47 @@ test('chapter fold is local decoration state and nested blocks remain addressabl
   assert.equal(plugin.getState(view.state).decorations.find().length,0)
 })
 test('duplicate assigns new persistent IDs and remaps links inside copied content only',()=>{
-  const link=schema.mark('link',{href:'/p/manual#b-control'})
-  const paragraph=schema.node('paragraph',{id:'source'},schema.text('跳转',[link]))
-  const copied=duplicateFragment(Fragment.from([heading('control',2,'电控盒安装'),paragraph,schema.node('image',{id:'picture',assetId:'original-file'})]))
+  const pageId=crypto.randomUUID(),target=crypto.randomUUID()
+  const link=schema.mark('link',{href:'/p/'+pageId+'#b-'+target})
+  const paragraph=schema.node('paragraph',{id:'source'},schema.text('跳转',[link,schema.mark('bold')]))
+  const original=Fragment.from([heading(target,2,'电控盒安装'),paragraph,schema.node('image',{id:'picture',assetId:'original-file'})])
+  const copied=duplicateFragment(original,{pageId})
   const [h,p,img]=copied.content
-  assert.notEqual(h.attrs.id,'control')
+  assert.notEqual(h.attrs.id,target)
   assert.notEqual(p.attrs.id,'source')
   assert.equal(p.firstChild.marks[0].attrs.href,'#b-'+h.attrs.id)
+  assert.equal(p.firstChild.marks[1].type.name,'bold')
+  assert.equal(original.child(1).firstChild.marks[0].attrs.href,'/p/'+pageId+'#b-'+target)
   assert.notEqual(img.attrs.id,'picture')
   assert.equal(img.attrs.assetId,'original-file')
+})
+
+test('跨站同块 ID 不改写，只有来源页和复制范围都匹配时才更新目标', () => {
+  const id = 'abcde123-1111-4111-8111-111111111111'
+  const pageId = crypto.randomUUID(), origin = 'https://nas.example:8923'
+  const anchor = '#b-' + id, path = '/p/' + pageId, local = path + anchor
+  const other = '/p/' + crypto.randomUUID() + anchor
+  const keep = [
+    'https://other.example' + local, 'https://nas.example' + local, 'http://nas.example:8923' + local,
+    other, origin + other, path, path + '#b-' + crypto.randomUUID(), '/api/assets/' + id,
+    origin + path + '?mode=read' + anchor, origin + path + '?' + anchor,
+    'https://user@nas.example:8923' + local, origin + '/prefix' + local, origin + '/other/..' + local,
+    '/P/' + pageId + anchor, '/p/not-a-uuid' + anchor, 'https://[]' + local,
+  ]
+  function copy(hrefs, source) {
+    // ProseMirror joins adjacent text nodes once their link marks become equal.
+    const texts = hrefs.flatMap(href => [schema.text('链接', [schema.mark('link', {href})]), schema.text(' ')])
+    const node = schema.node('paragraph', {id}, texts)
+    const copied = duplicateFragment(Fragment.from(node), source).firstChild
+    assert.notEqual(copied.attrs.id, id)
+    return {target:'#b-' + copied.attrs.id, hrefs:copied.content.content.flatMap(n => n.marks.map(m => m.attrs.href))}
+  }
+  const inside = [anchor, local, origin + local, '#b-' + id.toUpperCase()]
+  const known = copy([...keep, ...inside], {origin, pageId})
+  assert.deepEqual(known.hrefs, [...keep, ...inside.map(() => known.target)])
+  const clipboard = copy([local, origin + local, anchor])
+  assert.deepEqual(clipboard.hrefs, [local, origin + local, clipboard.target])
+  assert.deepEqual(copy([origin + local], {pageId}).hrefs, [origin + local])
 })
 
 test('nested input persists only the edited paragraph and replays without changing an in-flight snapshot', () => {
