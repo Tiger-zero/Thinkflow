@@ -2,18 +2,22 @@ import { api, HttpError, scopeHeaders } from './http'
 import type { SiteScope } from './model'
 import { isId } from './links'
 
-export type Asset = { id: string; mime: string; name: string }
-export type RecentImage = Asset & { at: number; width?: number; height?: number }
+export type Asset = { id: string; mime: string; name: string; width?: number; height?: number }
+export type RecentImage = Asset & { at: number }
 
 export function zipPrefix({userId,instanceId}: SiteScope) {
   return userId + '/import-zip/' + instanceId + '/'
 }
 
 export const imageTypes = ['image/png','image/jpeg','image/webp','image/gif','image/avif']
-export function upload(file: File, scope?: SiteScope) {
+export async function upload(file: File, scope?: SiteScope, key?: string) {
   const data = new FormData()
   data.append('file',file)
-  return api<Asset>('assets','POST',data,undefined,scope && scopeHeaders(scope))
+  const headers: Record<string,string> = scope ? scopeHeaders(scope) : {}
+  if (key) headers['Idempotency-Key'] = key
+  const asset = await api<Asset>('assets','POST',data,undefined,headers)
+  if (!isId(asset?.id) || !asset.name || !asset.mime) throw Error('未收到完整的附件信息，请重试上传。')
+  return asset
 }
 
 export function download(data: BlobPart, mime: string, filename: string) {
@@ -42,7 +46,7 @@ export function recentImages(scope: SiteScope): RecentImage[] {
   } catch { return [] }
 }
 
-export function rememberImage(scope: SiteScope, asset: Asset & {width?: number; height?: number}, at = Date.now()) {
+export function rememberImage(scope: SiteScope, asset: Asset, at = Date.now()) {
   const item = {...asset,at}
   if (!valid(item)) return
   const seen = new Set<string>()

@@ -28,13 +28,14 @@ import { canDismissTemplate, type TemplateAttempt } from './templateRequest'
 import Dialog, { type Modal } from './Dialog'
 import { feature } from './feature'
 import { ReadingProtection, useProtectionPreference, useQuietTools, useReadingDrawer } from './reading'
-import Sidebar, { type SidebarHandle } from './Sidebar'
+import Sidebar, { type PageMove, type SidebarHandle } from './Sidebar'
 import Search, { plain, selectedText } from './Search'
 import Backlinks from './Backlinks'
 import ReferencePane, { type Reference } from './ReferencePane'
 import './knowledge.css'
 import {
   api,
+  HttpError,
   scopeHeaders,
   read,
   store,
@@ -381,7 +382,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     e.preventDefault()
     setMenu('')
   })
-  const pagesList = useCallback(async () => {
+  const pagesList = useCallback(async (allowCached = true) => {
     const key = user.id + '/pages'
     try {
       const all = await api<Page[]>('pages')
@@ -389,12 +390,35 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
       void store([[key, all]]).catch(() => {})
       return all
     } catch (e) {
-      if (!(e instanceof TypeError)) throw e
+      if (!allowCached || !(e instanceof TypeError)) throw e
       const all = (await read<Page[]>(key)) || []
       setPages(all)
       return all
     }
   }, [user.id])
+  const movePage = useCallback(async (id: string, body: PageMove) => {
+    // A lost response may hide a committed step. Refresh without replaying it
+    // or treating an old offline snapshot as confirmation of the new order.
+    let failure: Error | undefined
+    try {
+      await api('pages/' + id, 'PATCH', body, undefined, scopeHeaders(pageScope(user.id,id)))
+    } catch (e) {
+      failure = e instanceof HttpError ? e : new Error('无法确认移动结果，请核对页面树后再操作。')
+    }
+    let all: Page[]
+    try {
+      all = await pagesList(false)
+    } catch {
+      throw new Error(failure ? failure.message + ' 页面树未能刷新。' : '页面已移动，请重新加载以查看最新顺序。')
+    }
+    for (const page of all) {
+      const writer = writers.current.get(page.id)
+      if (writer && !page.deletedAt) {
+        writer.page = { ...writer.page, parentId: page.parentId, position: page.position }
+      }
+    }
+    if (failure) throw failure
+  }, [pagesList, user.id])
   // A save may finish after navigation. Only retire the same inactive writer,
   // after the receipt and its local checkpoint have both been confirmed.
   const releaseInactive = useCallback((writer: Writer) => {
@@ -678,13 +702,18 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
         if (atRisk(p).length) throw new Error('请先处理未保存的修改。')
         await api('pages/' + p.id, 'DELETE')
       }
-      if (modal?.type === 'rename' || modal?.type === 'move') {
-        if (modal.type === 'rename' && !title) throw new Error('请输入页面名称')
-        await api(
-          'pages/' + p.id,
-          'PATCH',
-          modal.type === 'rename' ? { title } : { parentId: form.get('parentId') || null },
-        )
+      if (modal?.type === 'move') {
+        const parent = form.get('parentId')
+        if (typeof parent !== 'string') throw new Error('请选择上级页面')
+        // A refresh can remove the selected option and silently select root.
+        // Always ask for a fresh choice after a failed move.
+        close()
+        await movePage(p.id, { parentId: parent || null })
+        return
+      }
+      if (modal?.type === 'rename') {
+        if (!title) throw new Error('请输入页面名称')
+        await api('pages/' + p.id, 'PATCH', { title })
       }
       const all = await pagesList()
       close()
@@ -794,7 +823,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
     }
     const navigation = request.current
     const id = await creation.create({
-      title: copyTitle(draft.title, '（找回的草稿）'), doc: draftList.owner.copyDraft(location.origin, draft),
+      title: copyTitle(draft.title, '（找回的草稿）'), ...draftList.owner.recoveredCopy(draft),
     })
     if (navigation !== request.current || activeRef.current !== draftList.owner) return
     close()
@@ -803,7 +832,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
   async function saveConflictCopy(w: Writer) {
     const seq = w.seq, navigation = request.current
     const copyId = await creation.create({
-      title: copyTitle(w.page.title, '（草稿副本）'), doc: w.copyDraft(location.origin),
+      title: copyTitle(w.page.title, '（草稿副本）'), ...await w.copyRequest(),
     }, w.page.parentId)
     if (navigation !== request.current || activeRef.current !== w) return
     close()
@@ -926,7 +955,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
         user={user} livePages={livePages} current={current} recent={recent}
         mobile={mobile} hidden={focus || leftClosed} menu={menu} busy={busy}
         setMenu={setMenu} closeMobile={() => setMobileNav(false)}
-        open={open} side={showReference} today={openToday} manage={manage} ancestors={ancestors} actionable={actionable} pagesList={pagesList}
+        open={open} side={showReference} today={openToday} manage={manage} ancestors={ancestors} actionable={actionable} movePage={movePage}
       />
       <BackupNotice />
       <div className="ws-main">
@@ -1413,6 +1442,7 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
           )}
           {modal.type === 'exchange' && (
             <Exchange
+              writer={active}
               saved={!!active && !active.dirty && !active.saving && !active.paused &&
                 (!active.page.live || !!(active.room?.ready && !active.room.dirty && !active.room.lost))}
               pages={livePages}
@@ -1420,12 +1450,12 @@ export default function Workspace({ user, signout, expired, cacheWarning }: {
               doc={active?.room?.currentDoc() ?? active?.doc}
               title={active?.page.title || '我的文档'}
               scope={scope}
-              onImport={protectedMode ? undefined : async (doc, title, zipKey) => {
+              onImport={protectedMode ? undefined : async selection => {
                 const before = request.current
-                const id = await creation.create({doc, title, zipKey})
+                const id = await creation.create(selection)
                 if (before !== request.current) return
+                if (!await open(id)) throw Error('页面已创建，暂时无法打开。请在这里重试，或从页面列表打开。')
                 close()
-                await open(id)
               }}
             />
           )}

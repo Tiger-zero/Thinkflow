@@ -47,6 +47,7 @@ export interface Draft {
   version: number
   seq: number
   pending?: Pending
+  copy?: {seq: number; title: string; parentId: string | null; key: string}
   at: number
   session: string
   title: string

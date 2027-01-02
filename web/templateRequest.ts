@@ -1,7 +1,8 @@
 import { api, copyDoc, uuid, type Doc, type OnlineUser, type Snapshot, type User } from './data'
 import { isCurrentWorkspace, pageScope } from './pageCache'
 import { isId } from './links'
-import { pageRequest, type Creation, type SourcePreview } from './pages/creation'
+import { pageRequest, type Creation, type ImportInput, type SourcePreview } from './pages/creation'
+import { zipPrefix } from './assets'
 import { templateDoc } from './Templates'
 
 export type TemplateAttempt = Creation
@@ -9,6 +10,9 @@ export type TemplateSelection = {
   title: string
   form?: FormData
   doc?: Doc
+  copyFrom?: string
+  copyKey?: string
+  imported?: ImportInput
   preview?: Snapshot
   zipKey?: string
   attempt?: Creation
@@ -42,7 +46,13 @@ export async function prepareCreation(user: User, parentId: string | null, selec
   if (!prior && !form?.get('sourcePage') && !['personal', 'copy', 'page'].includes(String(form?.get('template')))) {
     const {userId, instanceId} = pageScope(user.id, '')
     if (!isCurrentWorkspace(userId, instanceId)) throw unverified()
-    return pageRequest({userId, instanceId}, {title, parentId, doc: form ? templateDoc(form) : selection.doc}, zipKey)
+    const {imported,copyFrom,copyKey} = selection
+    if (imported) {
+      const path = imported.preview === undefined ? 'pages/import' : 'pages/import.md'
+      return {userId, instanceId, path, body:{...imported,title,parentId:null},
+        zipKey:imported.manifestHash ? zipPrefix({userId,instanceId}) + imported.manifestHash : undefined}
+    }
+    return pageRequest({userId, instanceId}, {title, parentId, doc: form ? templateDoc(form) : selection.doc, copyFrom}, zipKey, copyKey)
   }
   // Do not trust a cached identity or a capability observed at login.
   const current = await api<OnlineUser>('me').catch(() => undefined)

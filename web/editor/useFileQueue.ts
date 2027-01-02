@@ -18,13 +18,13 @@ function uploadOnce(p: PendingFile, scope: SiteScope, send: typeof upload) {
   const key = p.page + '/' + p.id
   let result = inflight.get(key)
   if (!result) {
-    result = send(p.file,scope).finally(()=>inflight.delete(key))
+    result = send(p.file,scope,p.id).finally(()=>inflight.delete(key))
     inflight.set(key,result)
   }
   return result
 }
 
-export function imageNode(id: string, image: Asset & {width?:number; height?:number}, alt?: string) {
+export function imageNode(id: string, image: Asset, alt?: string) {
   return {type:'image',attrs:{id,src:'/api/assets/'+image.id,assetId:image.id,
     alt:alt || image.name,width:image.width,height:image.height}}
 }
@@ -140,7 +140,11 @@ export function useFileQueue(editor: TiptapEditor | null, context: QueueScope, r
     const at = Date.now()
     const isImage = p.kind === 'image' && imageTypes.includes(asset.mime)
     let dimensions: {width:number, height:number} | undefined
-    if (isImage && typeof createImageBitmap === 'function') {
+    // Legacy servers and orientation-sensitive formats omit layout hints.
+    if (isImage && asset.width && asset.height && Number.isSafeInteger(asset.width) &&
+        Number.isSafeInteger(asset.height) && asset.width > 0 && asset.height > 0) {
+      dimensions = {width:asset.width, height:asset.height}
+    } else if (isImage && typeof createImageBitmap === 'function') {
       try {
         const bitmap = await createImageBitmap(p.file)
         dimensions = {width:bitmap.width, height:bitmap.height}

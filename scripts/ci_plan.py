@@ -9,7 +9,7 @@ import re
 import subprocess
 import tempfile
 
-from scripts.check_compose import SOURCE, render
+SOURCE = 'compose.yaml'
 
 
 TIERS = ('docs', 'compose', 'unit', 'browser', 'ui', 'editor', 'full')
@@ -18,7 +18,7 @@ IMAGE_TIERS = ('ui', 'editor', 'full')
 # are opt-in by path and are gated again by the event and branch in the job.
 RELEASE_FILES = {
     'Dockerfile', '.dockerignore', 'index.html', 'go.mod', 'go.sum', SOURCE,
-    'scripts/ci_plan.py', 'scripts/browser_suites.py', 'scripts/publish_image.py', '.github/workflows/dockerhub.yml',
+    'scripts/ci_plan.py', 'scripts/browser_suites.py', 'scripts/prepare_images.py', '.github/workflows/dockerhub.yml',
     '.github/scripts/plan-checks.sh',
     'scripts/image_inputs.py', 'scripts/verified_oci.py', '.github/scripts/install-crane.sh',
     '.github/scripts/smoke.sh', '.github/scripts/deployment-tests.sh',
@@ -65,7 +65,7 @@ FOCUSED = {
 
 
 def release_input(path):
-    return (path in RELEASE_FILES or
+    return (path in RELEASE_FILES or path.startswith('cmd/publish-image/') or
             path.startswith(('web/', 'public/', 'collaboration/', 'server/', 'migrations/', 'deploy/')) or
             ('/' not in path and any(fnmatchcase(path, pattern) for pattern in
                                      ('package*.json', 'tsconfig*.json', 'vite.config.*', '*.go'))))
@@ -96,6 +96,13 @@ def comments_only(old, new):
 
     if code(old) != code(new):
         return False
+    def render(root):
+        # Exclude credentials and host overrides when comparing comments.
+        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'DOCKER_CONFIG') if k in os.environ}
+        command = ['docker', 'compose', '--env-file', '/dev/null', '-p', 'thinkflow', '-f', SOURCE,
+                   'config', '--format', 'json']
+        return json.loads(subprocess.check_output(command, cwd=root, env=env, stderr=subprocess.PIPE))
+
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / SOURCE).write_text(old)
@@ -110,7 +117,7 @@ def classify(paths, *, comments=False):
     publish = compose_tests = timer = retention = backend = False
     for path in paths:
         name = Path(path).name
-        if path in COMPOSE_CHECKS or ('compose' in name and name.endswith(('.yaml', '.yml'))):
+        if path in COMPOSE_CHECKS or path.startswith('cmd/check-compose/') or ('compose' in name and name.endswith(('.yaml', '.yml'))):
             compose_tests = True
             tiers.add('compose')
             if path != SOURCE or comments:

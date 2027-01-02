@@ -53,7 +53,7 @@ app 容器 · Go 服务
 | 数据存储 | PostgreSQL 18.7、JSONB | 页面层级、文档快照、附件元数据、段落引用与待办索引、评论和表单 |
 | 中文检索 | `pg_trgm`、GIN 索引、`strpos` | 搜索页名、块正文和作者已确认的图片文字，定位到匹配内容 |
 | 本机存储 | IndexedDB、localStorage、Service Worker | 草稿、待上传文件、显示偏好、独立的只读离线副本和静态资源缓存 |
-| 文档交换 | mdast、micromark、GFM、fflate 0.8.3 | Markdown 解析与生成、图文 ZIP 打包和解包 |
+| 文档交换 | Go archive/zip、Goldmark、mdast、micromark、GFM、fflate 0.8.3 | 服务端校验和导入、已保存页面导出、本机预览及草稿导出 |
 | 备份与恢复 | PostgreSQL 18.7 的 `pg_dump`、`pg_restore` | 数据库导出、恢复，配合附件文件完成整站备份 |
 | 测试 | Go Test、Node.js 测试运行器、Playwright Core 1.65.1、Python unittest | 服务端与数据库测试、编辑器单测、浏览器回归、发布脚本验证 |
 | 构建与发布 | Docker Buildx、Compose v2、GitHub Actions、crane、Docker Hub | 按服务构建，在 `linux/amd64` 与 `linux/arm64` 上原生测试，校验摘要后合并已测试的 OCI 镜像清单 |

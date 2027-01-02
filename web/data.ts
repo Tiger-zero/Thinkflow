@@ -2,6 +2,7 @@ import type { Node as EditorNode } from '@tiptap/pm/model'
 import { SaveTiming, saveTimingEnabled } from './saveTiming'
 import { uuid } from './uuid.js'
 import { copyDoc } from './document'
+import { isId } from './links'
 import { applyEdit, matchesEdit, paragraphPatch, type BlockEdit } from './editor/changes'
 import { claimDraft, draftPrefix, rememberDraftSession } from './drafts'
 import { api, HttpError, rejectedPatch } from './http'
@@ -43,6 +44,7 @@ export class Writer {
   version: number
   baseInstanceId?: string
   seq: number
+  private copy?: Draft['copy']
   private localSeq: number
   private confirmedSeq: number
   private readonly timing = saveTimingEnabled ? new SaveTiming() : undefined
@@ -107,6 +109,7 @@ export class Writer {
     this.baseInstanceId = draft ? draft.baseInstanceId : page.instanceId
     this.seq = draft?.seq ?? 0
     this.pending = draft?.pending
+    this.copy = draft?.copy
     this.dirty = !!draft
     this.localSeq = this.seq
     this.confirmedSeq = draft ? -1 : this.seq
@@ -126,6 +129,7 @@ export class Writer {
       baseInstanceId: this.baseInstanceId,
       seq: this.seq,
       pending: this.pending,
+      copy: this.copy,
       at: Date.now(),
       session: this.session,
       lockProtected: !!navigator.locks,
@@ -210,12 +214,42 @@ export class Writer {
     return !!draft.baseInstanceId && draft.baseInstanceId === this.page.instanceId &&
       (!draft.pending || draft.pending.baseInstanceId === draft.baseInstanceId)
   }
-  copyDraft(origin: string, draft: DraftContent = this) {
+  private localSource(draft: DraftContent) {
     // A restore can change the instance without changing the address or page ID.
-    const sameInstance = this.knownBaseline(draft) &&
+    return this.knownBaseline(draft) &&
       (!this.conflict || this.conflict.instanceId === draft.baseInstanceId) &&
       (!this.user.instanceId || this.user.instanceId === draft.baseInstanceId)
-    return copyDoc(draft.doc, {pageId: this.page.id, origin: sameInstance ? origin : undefined})
+  }
+  copyDraft(origin: string, draft: DraftContent = this) {
+    return copyDoc(draft.doc, {pageId: this.page.id, origin: this.localSource(draft) ? origin : undefined})
+  }
+  // A copy from another instance must not turn its absolute links into local
+  // references. Keep the conservative client remapping for that case.
+  draftInput(draft: DraftContent = this) {
+    return this.localSource(draft)
+      ? {doc:draft.doc, copyFrom:this.page.id}
+      : {doc:this.copyDraft(location.origin,draft)}
+  }
+  recoveredCopy(draft: Draft) {
+    const input = this.draftInput(draft)
+    // The original tab may still own this draft. Derive a replay key without
+    // writing to its lease. A new baseline can restart the edit sequence.
+    if (!input.copyFrom || !isId(draft.session)) return input
+    return {...input, copyKey:'recover-' + draft.session + '-' + draft.version + '-' + draft.seq}
+  }
+  async copyRequest() {
+    const {seq} = this
+    const {title,parentId} = this.page
+    const input = this.draftInput()
+    if (!input.copyFrom) return input
+    if (this.copy?.seq !== seq || this.copy.title !== title || this.copy.parentId !== parentId)
+      this.copy = {seq,title,parentId,key:uuid()}
+    const copyKey = this.copy.key
+    // Persist before the first POST. A lost acknowledgement or failed read
+    // can then be retried from this draft after a reload.
+    if (!await this.write([[this.key, this.draft()]]))
+      throw Error('无法暂存草稿副本的请求键，请检查本机存储空间。')
+    return {...input, copyKey}
   }
   private compare({ doc, version, instanceId }: Conflict) {
     this.conflict = { doc, version, instanceId }

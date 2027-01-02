@@ -112,6 +112,30 @@ try {
   const different = await saved('同项中两张不同的图片均保留',nodes=>nodes.length===3 && nodes[1].attrs.src===src && nodes[2].type==='image' && nodes[2].attrs.src!==src)
   assert.deepEqual(different.images.map(image=>image.sha256),[sha(buffer),otherHash])
 
+  // Keep a second representation even if only the last pixel's alpha differs.
+  // Identical oversized images must also be preserved without a pixel comparison.
+  for (const [name,width,height] of [['末像素透明度不同',3,2],['超过四百万像素',2001,2000]]) {
+    await open(name)
+    const pair = await page.evaluate(([w,h])=>{
+      const canvas = document.createElement('canvas')
+      canvas.width = w
+      canvas.height = h
+      const encode = () => canvas.toDataURL().split(',')[1]
+      const original = encode()
+      if (w === 3) canvas.getContext('2d').fillRect(w-1,h-1,1,1)
+      return [original,encode()]
+    },[width,height])
+    const original = Buffer.from(pair[0],'base64')
+    const hosted = await json(await api.post('/api/assets',{multipart:{file:{name:'原图.png',mimeType:'image/png',buffer:original}}}))
+    const path = '/api/assets/'+hosted.id
+    await paste({'text/html':'<img src="'+path+'" alt="原图">','image/png':true},Buffer.from(pair[1],'base64'))
+    await page.waitForFunction(()=>!!window.pasteFileDigest)
+    const pasted = await page.evaluate(()=>window.pasteFileDigest)
+    const kept = await saved(name,nodes=>nodes.length===2 && nodes[0].attrs.src===path &&
+      nodes[1].type==='image' && nodes[1].attrs.src!==path)
+    assert.deepEqual(kept.images.map(image=>image.sha256),[sha(original),pasted])
+  }
+
   await open('F12 独立的纯文字说明')
   await paste({'text/plain':'只有纯文字格式包含的说明','text/html':'<img src="'+src+'" alt="原图">'})
   await saved('只有纯文字格式包含的说明',nodes=>nodes.length===2 && nodes[0].attrs.src===src && nodes[1].content?.[0].text==='只有纯文字格式包含的说明')

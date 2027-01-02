@@ -19,7 +19,7 @@ def _input(service, path):
     if service != 'app':
         return path.startswith(CONTEXTS[service] + '/')
     # The release tooling also determines the app's OCI metadata and packaging.
-    return (path.startswith(('web/', 'public/', 'server/', 'migrations/', '.github/scripts/'))
+    return (path.startswith(('web/', 'public/', 'server/', 'migrations/', '.github/scripts/', 'cmd/publish-image/'))
             or (path.startswith('scripts/') and path not in (
                 'scripts/check_compose.py', 'scripts/ci_summary.py', 'scripts/build_summary.py'))
             or path in ('.github/workflows/dockerhub.yml', 'Dockerfile', '.dockerignore',
@@ -99,3 +99,27 @@ def compatible_legacy_base(service: str, manifest: dict, image: str) -> bool:
         if not layers or _layers(image + '@' + child['digest'], arch)[:len(layers)] != layers:
             return False
     return not expected
+
+
+def main(args):
+    """Use the existing Dockerfile and lineage checks for the Go release plan."""
+    command, service, *rest = args
+    if command == 'base':
+        print(base_fingerprint(service))
+        return
+    if command != 'reuse':
+        raise ValueError('Expected base or reuse')
+    sha, base, image, digest = rest
+    compatible = False
+    if not changed(service, sha):
+        if base:
+            compatible = base == base_fingerprint(service)
+        else:
+            manifest = json.loads(subprocess.check_output(['crane', 'manifest', image + '@' + digest]))
+            compatible = compatible_legacy_base(service, manifest, image)
+    print('yes' if compatible else 'no')
+
+
+if __name__ == '__main__':
+    import sys
+    main(sys.argv[1:])

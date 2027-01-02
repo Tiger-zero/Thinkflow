@@ -128,3 +128,11 @@ def assemble(root: Path, service: str, sha: str, version: str, digests: dict[str
     index = {'schemaVersion': 2, 'mediaType': INDEX, 'manifests': manifests, 'annotations': annotations}
     (output / 'oci-layout').write_text(json.dumps(LAYOUT))
     (output / 'index.json').write_text(json.dumps(index, separators=(',', ':')))
+
+
+if __name__ == '__main__':
+    # Native preparation and final assembly must validate exactly the same
+    # archive format, even though only the Go publication job can push tags.
+    import sys
+    root, service, sha, version, digests, output, annotations = sys.argv[1:]
+    assemble(Path(root), service, sha, version, json.loads(digests), Path(output), json.loads(annotations))

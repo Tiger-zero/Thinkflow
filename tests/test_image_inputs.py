@@ -14,7 +14,7 @@ class InputTest(unittest.TestCase):
             'app': ['main.go', 'server/pages.go', 'migrations/004.sql', 'go.sum', 'web/Editor.tsx',
                     'index.html', 'public/sw.js', 'package-lock.json', 'tsconfig.json', 'vite.config.ts',
                     'Dockerfile', '.dockerignore', '.github/workflows/dockerhub.yml',
-                    'scripts/image_inputs.py', 'scripts/publish_image.py', 'scripts/verified_oci.py'],
+                    'scripts/image_inputs.py', 'cmd/publish-image/main.go', 'scripts/prepare_images.py', 'scripts/verified_oci.py'],
             'postgres': ['deploy/postgres/Dockerfile', 'deploy/postgres/10-application.sql',
                          'deploy/postgres/healthcheck.sh'],
             'collaboration': ['collaboration/server.mjs', 'collaboration/package-lock.json',

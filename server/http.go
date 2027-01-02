@@ -162,6 +162,10 @@ func (a *App) routes(web fs.FS) http.Handler {
 				limit = 8192
 			case "/api/live/internal":
 				limit = liveRequestLimit
+			case markdownImportPath:
+				limit = maxMarkdownSize + (1 << 20)
+			case "/api/pages/import":
+				limit = maxPortableSize + (1 << 20)
 			case "/api/assets":
 				limit = a.maxUpload + (1 << 20)
 			}

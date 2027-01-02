@@ -1,7 +1,7 @@
 import { useReadingProtection } from './reading'
 import { TaskEntry } from './TaskEntry'
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref, type RefObject } from 'react'
-import { api, type Page, type User } from './data'
+import type { Page, User } from './data'
 import { Brand, Tool } from './Controls'
 import { Icon, PageIcon } from './icons'
 import type { Modal } from './Dialog'
@@ -40,6 +40,10 @@ function PageMenu({ children }: { children: ReactNode }) {
   return <div ref={ref} className="ws-menu">{children}</div>
 }
 
+export type PageMove =
+  | { move: { kind: 'up' | 'down' } | { kind: Drop['zone']; targetId: string } }
+  | { parentId: string | null }
+
 type Props = {
   ref: Ref<SidebarHandle>
   user: User
@@ -58,11 +62,11 @@ type Props = {
   manage: (type: Modal['type'], page?: Page, parentId?: string) => void
   ancestors: (page: Page) => Page[]
   actionable: (fn: () => Promise<void>) => Promise<void>
-  pagesList: () => Promise<Page[]>
+  movePage: (id: string, body: PageMove) => Promise<void>
 }
 
 type Drop = { id: string; zone: 'before' | 'inside' | 'after' }
-type RowProps = Pick<Props, 'open' | 'side' | 'manage' | 'setMenu' | 'ancestors' | 'actionable' | 'busy'> & {
+type RowProps = Pick<Props, 'open' | 'side' | 'manage' | 'setMenu' | 'ancestors' | 'actionable' | 'movePage' | 'busy'> & {
   p: Page
   siblings: Page[]
   order: number
@@ -84,7 +88,7 @@ type RowProps = Pick<Props, 'open' | 'side' | 'manage' | 'setMenu' | 'ancestors'
 
 const PageRow = memo(function PageRow({
   p, siblings, order, depth, query, expandable, parent, isCollapsed, selected, selectedLink, active, menuOpen,
-  busy, setMenu, manage, dragged, drop, setDrop, open, side, fold, moveTree, actionable, ancestors,
+  busy, setMenu, manage, dragged, drop, setDrop, open, side, fold, moveTree, movePage, actionable, ancestors,
 }: RowProps) {
   const protectedMode = useReadingProtection()
   return (
@@ -172,7 +176,7 @@ const PageRow = memo(function PageRow({
               disabled={busy || order === 0}
               onClick={() => {
                 setMenu('')
-                void actionable(() => moveTree(p, siblings[order - 1], 'before'))
+                void actionable(() => query ? moveTree(p, siblings[order - 1], 'before') : movePage(p.id, {move:{kind:'up'}}))
               }}
             >
               <Icon name="up" />上移
@@ -181,7 +185,7 @@ const PageRow = memo(function PageRow({
               disabled={busy || order === siblings.length - 1}
               onClick={() => {
                 setMenu('')
-                void actionable(() => moveTree(p, siblings[order + 1], 'after'))
+                void actionable(() => query ? moveTree(p, siblings[order + 1], 'after') : movePage(p.id, {move:{kind:'down'}}))
               }}
             >
               <Icon name="down" />下移
@@ -196,7 +200,7 @@ const PageRow = memo(function PageRow({
 
 export default function Sidebar({
   ref, user, livePages, current, recent, mobile, hidden, menu, busy, setMenu,
-  closeMobile, today, side, open, manage, ancestors, actionable, pagesList,
+  closeMobile, today, side, open, manage, ancestors, actionable, movePage,
 }: Props) {
   const protectedMode = useReadingProtection()
   const [treeOpen, setTreeOpen] = useState(true)
@@ -294,16 +298,9 @@ export default function Sidebar({
   }))
   const moveTree = useCallback(async (source: Page, target: Page, zone: Drop['zone']) => {
     if (source.id === target.id || ancestors(target).some((p) => p.id === source.id)) return
-    const parentId = zone === 'inside' ? target.id : target.parentId
-    const siblings = (childrenByParent.get(parentId) || []).filter(p => p.id !== source.id)
-    const position =
-      zone === 'inside'
-        ? siblings.length
-        : siblings.findIndex((p) => p.id === target.id) + Number(zone === 'after')
-    await api('pages/' + source.id, 'PATCH', { parentId, position })
+    await movePage(source.id, {move:{kind:zone, targetId:target.id}})
     if (zone === 'inside') fold(target.id, false)
-    await pagesList()
-  }, [ancestors, childrenByParent, fold, pagesList])
+  }, [ancestors, fold, movePage])
   function tree(parent: string | null, depth = 0): ReactNode {
     const siblings = groups.get(parent) || []
     return siblings.map((p, order) => {
@@ -316,7 +313,7 @@ export default function Sidebar({
             selected={selectedPage?.id === p.id} selectedLink={selectedLink} active={current?.id === p.id}
             menuOpen={menu === p.id} busy={menu === p.id && busy} setMenu={setMenu} manage={manage}
             dragged={dragged} drop={drop?.id === p.id ? drop.zone : undefined} setDrop={setDrop}
-            open={open} side={side} fold={fold} moveTree={moveTree} actionable={actionable} ancestors={ancestors}/>
+            open={open} side={side} fold={fold} moveTree={moveTree} movePage={movePage} actionable={actionable} ancestors={ancestors}/>
           {children && !isCollapsed && tree(p.id, depth + 1)}
         </div>
       )

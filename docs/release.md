@@ -6,11 +6,11 @@
 
 在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 中，添加仓库变量 `DOCKERHUB_IMAGE`（格式为 `命名空间/仓库名`），以及仓库 Secrets `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。使用已创建的 Docker Hub 镜像仓库，令牌需有该仓库的读取、推送权限。
 
-向 `main` 推送服务代码、依赖、构建或发布配置变更时，**Docker Hub** 工作流会在测试通过后自动发布。Pull Request 只测试，只有发布作业能使用 Docker Hub 凭据。发布前会用根目录唯一的 `compose.yaml`、候选镜像和随机回环端口启动独立测试项目。可用 `python3 scripts/check_compose.py` 在本地复查模板。
+向 `main` 推送服务代码、依赖、构建或发布配置变更时，**Docker Hub** 工作流会在测试通过后自动发布。Pull Request 只测试，只有发布作业能使用 Docker Hub 凭据。发布前会用根目录唯一的 `compose.yaml`、候选镜像和随机回环端口启动独立测试项目。可用 `go run ./cmd/check-compose` 在本地复查模板。
 
 ## 哪些镜像需要构建
 
-[镜像检查脚本](../scripts/image_inputs.py)逐个核对服务。每个服务以当前已发布镜像的源码提交为比较起点，因此也能发现上次发布失败后尚未上线的改动。若新提交需要的镜像缺失或基础镜像摘要变化，会重建相应服务。三个镜像均无变化时仅验证原组合，不生成新版本。
+[Go 发布工具](../cmd/publish-image)调用[镜像检查脚本](../scripts/image_inputs.py)逐个核对服务。每个服务以当前已发布镜像的源码提交为比较起点，因此也能发现上次发布失败后尚未上线的改动。若新提交需要的镜像缺失或基础镜像摘要变化，会重建相应服务。三个镜像均无变化时仅验证原组合，不生成新版本。
 
 | 镜像 | 触发构建的主要改动 | 固定来源标签 |
 | --- | --- | --- |
@@ -70,6 +70,6 @@
 
 固定来源标签中的 SHA 指向**该镜像实际构建时的提交**。复用镜像会保留原有标签和摘要，因此一次发布中的三个 SHA 可能不同。要复现完整组合，下载该次 Actions 运行的 `thinkflow-compose`。其中仅包含一份由根目录模板生成的 Compose 文件，三个 `image` 字段均按来源标签和摘要固定。已有站点可按 [NAS 升级说明](deploy.md#5-升级与排查) 更新私有配置。
 
-若发布中断，在该次运行中选择 **Re-run failed jobs**。工作流会核对已有镜像摘要，补齐未完成的标签。用于发布的临时镜像保留 3 天，过期后请重跑全部作业。重跑较旧提交时会保留新版的常用标签。版本与重试规则可用 `python3 -m unittest discover -s tests -p test_publish_image.py` 验证。
+若发布中断，在该次运行中选择 **Re-run failed jobs**。工作流会核对已有镜像摘要，补齐未完成的标签。用于发布的临时镜像保留 3 天，过期后请重跑全部作业。重跑较旧提交时会保留新版的常用标签。版本与重试规则可用 `go test -count=1 ./cmd/publish-image` 验证。
 
 已有 PostgreSQL 18.7 站点请先完成[整站备份并导出](deploy.md#3-创建第一次整站备份)。从双容器版本更新时，对照唯一的 [compose.yaml](../compose.yaml) 补上协作服务、应用连接设置和依赖项，保留原项目名、数据库凭据及所有挂载路径。在原项目目录执行 `docker compose up -d --wait`。NAS 反向代理需要支持 `/api/live/socket` 的 WebSocket 升级。

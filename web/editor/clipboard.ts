@@ -143,8 +143,15 @@ export async function samePicture(file: File, src: string): Promise<boolean> {
       ctx!.drawImage(bitmap,0,0)
       return ctx!.getImageData(0,0,width,height).data
     }
+    // Canvas returns RGBA8. Compare all four channels per pixel without
+    // copying either buffer or calling a callback for every channel.
     const a = pixels(first), b = pixels(second)
-    return a.every((value,index)=>value === b[index])
+    const left = new Uint32Array(a.buffer, a.byteOffset, a.length / 4)
+    const right = new Uint32Array(b.buffer, b.byteOffset, b.length / 4)
+    for (let i = 0; i < left.length; i++) {
+      if (left[i] !== right[i]) return false
+    }
+    return true
   } catch { return false }
   finally { first?.close(); second?.close() }
 }

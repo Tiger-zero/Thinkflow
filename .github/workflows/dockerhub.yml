@@ -53,6 +53,11 @@ jobs:
       - id: changes
         name: Select checks for the entire diff
         run: python3 -m scripts.ci_plan
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: steps.changes.outputs.tier != 'docs'
+        with:
+          go-version: '1.26.x'
+          cache: false
       - name: Verify test selection and Compose alongside read-only image discovery
         id: images
         if: steps.changes.outputs.tier != 'docs'
@@ -118,7 +123,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_project_runner.py
           python3 -m unittest discover -s tests -p test_image_inputs.py
           python3 -m unittest discover -s tests -p test_verified_oci.py
-          python3 -m unittest discover -s tests -p test_publish_image.py
+          python3 -m unittest discover -s tests -p test_prepare_images.py
 
   image_amd64:
     needs: plan
@@ -188,7 +193,7 @@ jobs:
       - name: Verify the three services on native ARM64
         if: env.ARCH == 'arm64'
         run: |
-          python3 -m scripts.publish_image prepare
+          python3 -m scripts.prepare_images prepare
           .github/scripts/smoke.sh new-level:smoke new-level:postgres-smoke new-level:collaboration-smoke
       # Include the plan even when all three images are reused and no tar exists.
       - name: Record AMD64 candidate inputs
@@ -236,7 +241,7 @@ jobs:
         if: fromJSON(env.IMAGE_PLAN).images.postgres.digest != '' || fromJSON(env.IMAGE_PLAN).images.collaboration.digest != ''
         run: |
           # prepare joins each pull and retries failures before checking identity.
-          python3 -m scripts.publish_image prefetch </dev/null >"$RUNNER_TEMP/prefetch.log" 2>&1 &
+          python3 -m scripts.prepare_images prefetch </dev/null >"$RUNNER_TEMP/prefetch.log" 2>&1 &
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
@@ -254,7 +259,7 @@ jobs:
           node .github/scripts/verify-deps.mjs &
           deps=$!
           status=0
-          python3 -m scripts.publish_image prepare || status=1
+          python3 -m scripts.prepare_images prepare || status=1
           wait "$deps" || status=1
           exit "$status"
       - name: Run both browser groups on isolated three-service projects
@@ -324,6 +329,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Build the release command before registry login
+        run: go build -trimpath -o "$RUNNER_TEMP/publish-image" ./cmd/publish-image
       - name: Install crane for OCI publishing and verification
         run: .github/scripts/install-crane.sh
       - name: Download both native builds and three receipts in parallel
@@ -346,7 +357,7 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Publish tested manifests and pin the exact three images
-        run: python3 -m scripts.publish_image publish
+        run: '"$RUNNER_TEMP/publish-image" publish'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: thinkflow-compose

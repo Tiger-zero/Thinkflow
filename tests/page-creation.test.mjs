@@ -95,3 +95,47 @@ test('副本名称按字符限制，不截断长标题中的 Unicode 字符',()=
   const title='页'+'📖'.repeat(299)
   assert.equal(copyTitle(title),'页'+'📖'.repeat(295)+'（副本）')
 })
+
+test('草稿复制保留原始块和作用域，回执丢失后仅在请求头重放同一幂等键',async t=>{
+  const copyFrom=randomUUID(), copyKey='recover-'+randomUUID()+'-3-1'
+  const input={title:'另存',doc,parentId:null,copyFrom}
+  const request=pageRequest(settings,input,undefined,copyKey)
+  const saved=[], sent=[]
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    sent.push({url,headers:options.headers,body:JSON.parse(options.body)})
+    if(sent.length===1) throw new TypeError('network')
+    return Response.json(receipt)
+  })
+  const write=async rows=>saved.push(structuredClone(rows))
+  await assert.rejects(sendCreation(request,write),/确认/)
+  assert.equal(await sendCreation(saved[0][0][1],write,true),receipt.id)
+  assert.deepEqual(sent[0],sent[1])
+  assert.equal(sent[0].url,'/api/pages')
+  assert.equal(sent[0].headers['X-Thinkflow-Workspace'],settings.userId+'/'+settings.instanceId)
+  assert.equal(sent[0].headers['Idempotency-Key'],copyKey)
+  assert.deepEqual(sent[0].body,input)
+})
+
+for (const path of ['pages/import','pages/import.md']) {
+  test(path+' 回执丢失后从本机恢复相同的原文件、标题、请求键和预览',async t=>{
+    const key=randomUUID(), title='导入测试'
+    const preview=path.endsWith('.md') ? JSON.stringify({blocks:1,excerpt:'正文',warnings:[]}) : undefined
+    const file=new File(['正文'],preview?'test.md':'test.zip')
+    const request={...settings,path,body:{title,parentId:null,key,file,preview}}
+    const saved=[], sent=[]
+    t.mock.method(globalThis,'fetch',async(url,options)=>{
+      const {headers,body}=options
+      sent.push({url,headers,title:body.get('title'),file:await body.get('file').text(),preview:body.get('preview')})
+      if(sent.length===1) throw new TypeError('network')
+      return Response.json(receipt)
+    })
+    const write=async rows=>saved.push(structuredClone(rows))
+    await assert.rejects(sendCreation(request,write),/确认/)
+    assert.equal(await sendCreation(saved[0][0][1],write,true),receipt.id)
+    assert.deepEqual(sent[0],sent[1])
+    assert.deepEqual(sent[0],{url:'/api/'+path,headers:{
+      'X-Thinkflow-Workspace':settings.userId+'/'+settings.instanceId,'Idempotency-Key':key,
+    },title,file:'正文',preview:preview ?? null})
+    assert.deepEqual(saved.at(-1),[[requestPrefix(settings)+key,undefined]])
+  })
+}

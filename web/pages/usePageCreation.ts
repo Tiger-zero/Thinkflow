@@ -31,11 +31,16 @@ export function usePageCreation(user: User, instanceId: string | undefined, refr
     sending.current = true
     try {
       const { attempt, remember } = selection
-      const item = await prepareCreation(user, parentId ?? null, selection)
+      let item = await prepareCreation(user, parentId ?? null, selection)
+      let replay = !!attempt
       if (!attempt) {
         // A matching title is only a prompt to review, never an automatic replay.
         const records = await saved(item)
-        if (records.some(old => old.path !== 'today' && (
+        const original = records.find(old => requestKey(old) === requestKey(item))
+        if (original) {
+          item = original
+          replay = true
+        } else if (records.some(old => old.path !== 'today' && (
           (item.zipKey && item.zipKey === old.zipKey) ||
           (old.body.title === item.body.title && old.body.parentId === item.body.parentId)
         ))) {
@@ -47,11 +52,11 @@ export function usePageCreation(user: User, instanceId: string | undefined, refr
       if (!id) {
         if (!attempt) remember?.(item)
         try {
-          id = await sendCreation(item, store, !!attempt)
+          id = await sendCreation(item, store, replay)
         } catch (error) {
           if (error instanceof Unconfirmed) {
             setPending(old => [item, ...old.filter(entry => requestKey(entry) !== requestKey(item))])
-          } else if (!attempt) remember?.(undefined)
+          } else if (!replay) remember?.(undefined)
           throw error
         }
         remove(item)

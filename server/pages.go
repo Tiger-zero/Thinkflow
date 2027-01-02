@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -29,7 +28,11 @@ func (a *App) registerPages(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/daily-settings", a.handle(a.dailySettings))
 	mux.HandleFunc("PUT /api/daily-settings", a.handle(a.dailySettings))
 	a.registerTasks(mux)
+	mux.HandleFunc("POST /api/pages/import", a.handle(a.importPage))
+	mux.HandleFunc("POST "+markdownImportPath, a.handle(a.importPage))
 	mux.HandleFunc("GET /api/pages/{id}", a.handle(a.getPage))
+	mux.HandleFunc("GET /api/pages/{id}/export.zip", a.handle(a.exportPage(a.exportZIP)))
+	mux.HandleFunc("GET /api/pages/{id}/export.md", a.handle(a.exportPage(exportMarkdown)))
 	mux.HandleFunc("PATCH /api/pages/{id}", a.handle(a.updatePage))
 	mux.HandleFunc("DELETE /api/pages/{id}", a.handle(a.deletePage))
 	mux.HandleFunc("GET /api/pages/{id}/restore", a.handle(a.planRecovery))
@@ -161,23 +164,6 @@ func nextPosition(ctx context.Context, tx pgx.Tx, owner string, parent *string) 
 	return pos, err
 }
 
-func reorderPage(ctx context.Context, tx pgx.Tx, owner, id string, parent *string, target int64) (int64, error) {
-	rows, err := tx.Query(ctx, `SELECT id FROM pages WHERE id<>$1 AND owner_id=$2
-        AND parent_id IS NOT DISTINCT FROM $3::uuid AND deleted_at IS NULL ORDER BY position,id`, id, owner, parent)
-	if err != nil {
-		return 0, err
-	}
-	siblings, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return 0, err
-	}
-	idx := min(int64(len(siblings)), target)
-	siblings = slices.Insert(siblings, int(idx), id)
-	_, err = tx.Exec(ctx, `UPDATE pages p SET position=s.ord FROM unnest($1::text[]::uuid[]) WITH ORDINALITY s(id,ord)
-        WHERE s.id=p.id AND p.position<>s.ord`, siblings)
-	return idx + 1, err
-}
-
 func (a *App) updatePage(w http.ResponseWriter, r *http.Request) error {
 	var body struct {
 		requestScope
@@ -185,12 +171,20 @@ func (a *App) updatePage(w http.ResponseWriter, r *http.Request) error {
 		ParentID   json.RawMessage `json:"parentId"`
 		Position   json.RawMessage `json:"position"`
 		IsTemplate *bool           `json:"isTemplate"`
+		Move       json.RawMessage `json:"move"`
 	}
 	if err := decode(r, &body); err != nil {
 		return err
 	}
 	ctx, owner, id := r.Context(), ownerID(r), r.PathValue("id")
-	err := a.write(ctx, func(tx pgx.Tx) error {
+	if body.Move != nil && (body.Position != nil || body.ParentID != nil) {
+		return fail(400, "不能同时指定相对移动和绝对位置")
+	}
+	move, err := parsePageMove(body.Move, body.Position, id)
+	if err != nil {
+		return err
+	}
+	err = a.write(ctx, func(tx pgx.Tx) error {
 		if err := lockTree(ctx, tx, owner); err != nil {
 			return err
 		}
@@ -214,34 +208,39 @@ func (a *App) updatePage(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 		}
+		next := parent
 		if body.ParentID != nil {
 			// Absent = leave the page in place. Explicit null = move to root.
-			var next *string
+			next = nil
 			if json.Unmarshal(body.ParentID, &next) != nil {
 				return fail(400, "父页面不可用")
 			}
+		} else if move != nil && move.target != "" {
+			next, err = move.destination(ctx, tx, owner)
+			if err != nil {
+				return err
+			}
+		}
+		if (next == nil) != (parent == nil) || (next != nil && !strings.EqualFold(*next, *parent)) {
 			if err := checkParent(ctx, tx, owner, id, next); err != nil {
 				return err
 			}
-			if (next == nil) != (parent == nil) || (next != nil && *next != *parent) {
-				parent = next
+			parent = next
+			if move == nil {
 				pos, err = nextPosition(ctx, tx, owner, parent)
 				if err != nil {
 					return err
 				}
 			}
 		}
-		if body.Position != nil {
-			var target *int64
-			if json.Unmarshal(body.Position, &target) != nil || target == nil || *target < 0 || *target > 1<<53-1 {
-				return fail(400, "无效排序位置")
-			}
-			pos, err = reorderPage(ctx, tx, owner, id, parent, *target)
+		if move != nil {
+			pos, err = move.reorder(ctx, tx, owner, id, parent)
 			if err != nil {
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, "UPDATE pages SET title=$1,parent_id=$2,position=$3,updated_at=now(),is_template=COALESCE($5,is_template) WHERE id=$4", title, parent, pos, id, body.IsTemplate)
+		_, err = tx.Exec(ctx, `UPDATE pages SET title=$1,parent_id=$2,position=$3,updated_at=now(),is_template=COALESCE($5,is_template)
+		    WHERE id=$4 AND (title,parent_id,position,is_template) IS DISTINCT FROM ($1,$2,$3,COALESCE($5,is_template))`, title, parent, pos, id, body.IsTemplate)
 		return err
 	})
 	if err != nil {

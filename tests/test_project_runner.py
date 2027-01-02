@@ -77,7 +77,9 @@ class PlanRunnerTest(unittest.TestCase):
         python = directory / 'python3'
         python.write_text(r'''#!/usr/bin/env bash
 set -eu
-echo "${!#}" >> calls
+call=${!#}
+if [[ $call == ./cmd/check-compose ]]; then call="$1 $call"; fi
+echo "$call" >> calls
 if [[ ${!#} == plan ]]; then
   [[ $PATH == "$RUNNER_TEMP/crane-bin:"* ]]
 fi
@@ -90,9 +92,10 @@ if [[ $TIER == full && $FAIL != install && ( ${!#} == plan || ${!#} == test_ci_p
   done
   [[ -e plan && -e test_ci_plan.py ]]
 fi
-[[ ${!#} != "$FAIL" ]]
+[[ "$call" != "$FAIL" ]]
 ''')
         python.chmod(0o755)
+        (directory / 'go').symlink_to(python)
         env = dict(os.environ, TIER=tier, COMPOSE_TESTS=str(compose).lower(), FAIL=fail,
                    RUNNER_TEMP=str(directory), PATH=f"{directory}:{os.environ['PATH']}")
         result = subprocess.run([Path('.github/scripts/plan-checks.sh').resolve()], cwd=directory,
@@ -101,19 +104,19 @@ fi
         return (directory / 'calls').read_text().splitlines()
 
     def test_registry_only_for_image_tiers(self):
-        checks = ['test_ci_plan.py', 'scripts/check_compose.py']
-        self.assertEqual(self.run_checks('compose', True), checks + ['test_compose.py'])
+        checks = ['test_ci_plan.py', 'run ./cmd/check-compose']
+        self.assertEqual(self.run_checks('compose', True), checks + ['test ./cmd/check-compose'])
         for tier in ('unit', 'browser'):
             self.assertEqual(self.run_checks(tier), checks)
         for tier in ('ui', 'editor', 'full'):
             self.assertCountEqual(self.run_checks(tier), checks + ['install', 'plan'])
 
     def test_either_failure_blocks_build_and_waits_for_the_other_side(self):
-        for fail in ('install', 'plan', 'test_ci_plan.py', 'scripts/check_compose.py', 'test_compose.py'):
+        for fail in ('install', 'plan', 'test_ci_plan.py', 'run ./cmd/check-compose', 'test ./cmd/check-compose'):
             with self.subTest(fail=fail):
                 calls = self.run_checks('full', True, fail)
                 if fail in ('install', 'plan'):
-                    self.assertIn('test_compose.py', calls)
+                    self.assertIn('test ./cmd/check-compose', calls)
                     self.assertEqual('plan' in calls, fail != 'install')
                 else:
                     self.assertIn('plan', calls)

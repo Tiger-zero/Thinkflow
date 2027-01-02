@@ -123,7 +123,7 @@ function Editor(props: Props & { ready:boolean; extensions:LiveSession['extensio
   const options = useMemo(() => menu ? menuOptions(menu, pages, blocks.hits) : [], [menu, pages, blocks.hits])
   const selectedOption = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<Menu | null>(null)
-  const setMenu = (value: Menu | null) => { menuRef.current = value; reactSetMenu(value) }
+  const setMenu = useCallback((value: Menu | null) => { menuRef.current = value; reactSetMenu(value) }, [])
   const [floating, setFloating] = useState<Point | null>(null)
   const [link, setLink] = useState<LinkTarget | null>(null)
   const [notice, setNotice] = useState<ReactNode>('')
@@ -172,7 +172,7 @@ function Editor(props: Props & { ready:boolean; extensions:LiveSession['extensio
       actions.current.fileDrop(files,view.posAtCoords({left:e.clientX,top:e.clientY})?.pos ?? view.state.selection.from)
       return true
     },
-  }), [])
+  }), [setMenu])
   const editor = useEditor({
     // Wait until the lazy component has mounted before creating the editor view.
     immediatelyRender: false,
@@ -393,11 +393,14 @@ function Editor(props: Props & { ready:boolean; extensions:LiveSession['extensio
     drag.current = null
     setLine(null)
   }, [editor, readOnly])
+  // Keep outline row callbacks stable while the lazy editor is mounting.
+  const {activeEditor} = props
   const saveFolds = useCallback((ids:Set<string>) => {
     setFolded(ids)
-    if (editor) applyFold(editor.view,ids)
+    const current = activeEditor.current
+    if (current && !current.isDestroyed) applyFold(current.view,ids)
     try { localStorage.setItem('thinkflow-folds:'+pageKey(),JSON.stringify([...ids])) } catch { /* Folding remains available for this session. */ }
-  }, [editor])
+  }, [activeEditor])
   function jumpTo(id:string, writeHash:boolean, focus = true, highlight = true) {
     if (!editor || editor.isDestroyed) return
     locator.current?.cancel()
@@ -504,8 +507,9 @@ function Editor(props: Props & { ready:boolean; extensions:LiveSession['extensio
     saveFolds(ids)
   }, [folded, saveFolds])
   const move = useCallback((source:string,target:string,after:boolean) => {
-    if (editor && moveSection(editor.view,source,target,after)) jump(source)
-  }, [editor, jump])
+    const current = activeEditor.current
+    if (current && !current.isDestroyed && moveSection(current.view,source,target,after)) jump(source)
+  }, [activeEditor, jump])
   const queue = useFileQueue(editor,props,readOnly,upload,setNotice)
   const {queueFiles} = queue
   actions.current.pasteFiles=items=>queueFiles(items.map(item=>item.file),editor?.state.selection.from ?? 0,undefined,items)

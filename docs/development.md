@@ -13,6 +13,13 @@
 | M2 保存与检索 | 离线刷新、多标签冲突、响应丢失后的幂等重试、历史恢复、索引重建、中文短词与三字检索 | 设置具有建库权限的独立 PostgreSQL 测试连接 `TEST_DATABASE_URL` 后运行 `RUN_SEARCH_PLAN=1 go test -count=1 -v ./server` |
 | M3 交换与运维 | Markdown 和 ZIP 下载/导入、30 张图校验、空卷还原、用旧书签打开恢复后的手册 | `node tests/e2e/exchange.mjs`、`node tests/e2e/restore-compose.mjs` |
 
+### Go 迁移验证
+
+- [文档交换](exchange.md)支持单页 ZIP 流式导出、确认后导入、Markdown 格式核对和未保存草稿导出。运行 `node tests/e2e/exchange.mjs`、`node tests/e2e/markdown-compat.mjs` 和 `node tests/e2e/save-safety.mjs` 检查真实站点。
+- [图片上传](image-upload-tuning.md)保留原件和本机待上传任务。运行 `node tests/e2e/upload-queue.mjs` 检查重试，运行 `node tests/e2e/workspace.mjs` 检查[页面移动](page-tree.md)。
+- 开发环境使用 `go run ./cmd/check-compose` 核对 Compose 配置，使用 `go test ./cmd/...` 和 `python3 -m unittest discover -s tests -p 'test_*.py'` 检查工具与流水线。实际发布条件见[构建与发布](release.md)。
+- 以上各阶段的性能报告采用当时的隔离构建，早于协作主线合并。当前主线的缩略图预热、实时协作和发布方式有变化，不能直接沿用当时的耗时或部署步骤。
+
 ### 历史验收记录
 
 以下报告保留了当时的镜像、依赖和测试环境。旧版本的性能数字仅适用于报告中的样本，当前部署请以 [NAS 部署手册](deploy.md)为准。

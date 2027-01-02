@@ -54,3 +54,5 @@ docker build -t localhost/thinkflow:postgres-18.7 ./deploy/postgres
 ## 文档
 
 [NAS 部署、备份与恢复](docs/deploy.md) · [技术栈与系统架构](docs/tech-stack.md) · [开发历程与验收](docs/development.md) · [构建与发布](docs/release.md) · [S0–S4 合并与升级核对](docs/thinkflow-wolai-roadmap.md)
+
+[页面树排序](docs/page-tree.md) · [图文包导出](docs/zip-export.md) · [导入与副本](docs/zip-import.md) · [Markdown 兼容性](docs/markdown.md) · [图片上传复测](docs/image-upload-tuning.md)

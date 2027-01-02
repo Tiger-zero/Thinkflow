@@ -18,9 +18,9 @@ class SelectionTest(unittest.TestCase):
         for path, tier in {
             'README.md': 'docs', 'docs/screenshot.png': 'docs',
             'scripts/check_compose.py': 'compose', 'tests/test_compose.py': 'compose',
-            'docs/nas/docker-compose.yml': 'compose', 'tests/editor.test.mjs': 'unit',
+            'cmd/check-compose/main.go': 'compose', 'docs/nas/docker-compose.yml': 'compose', 'tests/editor.test.mjs': 'unit',
             'scripts/ci_summary.py': 'unit', 'scripts/build_summary.py': 'unit', 'tests/test_ci_summary.py': 'unit',
-            'tests/test_publish_image.py': 'unit', 'server/backup_test.go': 'unit',
+            'tests/test_prepare_images.py': 'unit', 'cmd/publish-image/publish_test.go': 'unit', 'server/backup_test.go': 'unit',
             'collaboration/server.test.mjs': 'unit', 'tests/e2e/editor-input.mjs': 'browser',
         }.items():
             with self.subTest(path=path):
@@ -45,7 +45,7 @@ class SelectionTest(unittest.TestCase):
         for path in ('web/Editor.tsx', 'web/editor/schema.ts', 'web/data.ts', 'web/live.tsx',
                      'web/Workspace.tsx', 'web/OfflineLibrary.tsx', 'public/sw.js'):
             self.assertEqual(classify([path, 'web/workspace.css']), Plan('editor', publish=True, backend=False))
-        for path in ('server/pages.go', 'collaboration/document.mjs', 'go.sum', 'package-lock.json', '.github/scripts/plan-checks.sh',
+        for path in ('cmd/publish-image/main.go', 'scripts/prepare_images.py', 'server/pages.go', 'collaboration/document.mjs', 'go.sum', 'package-lock.json', '.github/scripts/plan-checks.sh',
                      'web/Backups.tsx', '.github/scripts/smoke.sh', 'scripts/browser_suites.py',
                      '.github/scripts/browser-tests.sh', '.github/scripts/verify-deps.mjs', '.github/scripts/test-project.sh'):
             self.assertEqual(classify(['web/Editor.tsx', path, 'web/Search.tsx']), Plan('full', publish=True))

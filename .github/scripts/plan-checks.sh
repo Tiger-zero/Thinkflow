@@ -4,16 +4,16 @@ set -euo pipefail
 
 validate() {
   python3 -m unittest discover -s tests -p test_ci_plan.py
-  python3 scripts/check_compose.py
+  go run ./cmd/check-compose
   if [[ $COMPOSE_TESTS == true ]]; then
-    python3 -m unittest discover -s tests -p test_compose.py
+    go test -count=1 ./cmd/check-compose
   fi
 }
 
 discover_images() {
   .github/scripts/install-crane.sh
   # GITHUB_PATH is only picked up in the next step.
-  PATH="$RUNNER_TEMP/crane-bin:$PATH" python3 -m scripts.publish_image plan
+  PATH="$RUNNER_TEMP/crane-bin:$PATH" go run ./cmd/publish-image plan
 }
 
 case "$TIER" in

@@ -13,6 +13,7 @@ import (
 func (a *App) createPage(w http.ResponseWriter, r *http.Request) error {
 	var body struct {
 		legacyCreation
+		CopyFrom *string         `json:"copyFrom"`
 		Key      string          `json:"key"`
 		Preview  *sourcePreview  `json:"preview"`
 		Title    string          `json:"title"`
@@ -25,6 +26,15 @@ func (a *App) createPage(w http.ResponseWriter, r *http.Request) error {
 	name, err := pageTitle(body.Title)
 	if err != nil {
 		return err
+	}
+	// The upload/import client sends the immutable draft with an HTTP
+	// idempotency key. Keep template previews and journaled body keys on
+	// their original path so neither protocol can bypass the other's checks.
+	if body.CopyFrom != nil || len(r.Header.Values("Idempotency-Key")) > 0 {
+		if body.Preview != nil || body.Key != "" || body.legacyCreation != (legacyCreation{}) {
+			return fail(400, "请勿混用创建请求格式")
+		}
+		return a.createDraftPage(w, r, name, body.ParentID, body.CopyFrom, body.Doc)
 	}
 	if body.Preview != nil && (body.Doc == nil || body.Key == "" || !body.Preview.valid()) {
 		return fail(400, "请选择有效的来源页面并确认正文")
