@@ -60,7 +60,16 @@ func (a *App) validateDoc(raw []byte) error {
 
 func inspectDocument(raw json.RawMessage, assignIDs bool) (document, error) {
 	var root editorNode
-	if json.Unmarshal(raw, &root) != nil || root.Type != "doc" || len(root.Content) == 0 || len(root.Marks) > 0 || root.Text != "" {
+	if json.Unmarshal(raw, &root) != nil {
+		return document{}, fail(400, "文档格式不正确")
+	}
+	return inspectTree(root, raw, assignIDs)
+}
+
+// Parsed imports already have a tree. Share the save validator and build
+// indexes from those same nodes, without a second JSON decode.
+func inspectTree(root editorNode, raw json.RawMessage, assignIDs bool) (document, error) {
+	if root.Type != "doc" || len(root.Content) == 0 || len(root.Marks) > 0 || root.Text != "" {
 		return document{}, fail(400, "文档格式不正确")
 	}
 	v := docInspector{blockIDs: make(map[string]bool), assetIDs: make(map[string]bool), assignIDs: assignIDs}
@@ -69,7 +78,7 @@ func inspectDocument(raw json.RawMessage, assignIDs bool) (document, error) {
 			return document{}, err
 		}
 	}
-	if assignIDs {
+	if assignIDs || raw == nil {
 		var err error
 		raw, err = json.Marshal(root)
 		if err != nil {
@@ -218,8 +227,11 @@ func (v *docInspector) validateMarks(marks []editorMark) error {
 			}
 		case "link":
 			href, _ := mark.Attrs["href"].(string)
-			if !v.validLink(href) {
+			if !validDocumentLink(href) {
 				return fail(400, "链接地址无效")
+			}
+			if id, ok := strings.CutPrefix(href, "/api/assets/"); ok {
+				v.addAsset(id)
 			}
 		default:
 			return fail(400, "不支持的文字格式")
@@ -228,18 +240,14 @@ func (v *docInspector) validateMarks(marks []editorMark) error {
 	return nil
 }
 
-func (v *docInspector) validLink(href string) bool {
+func validDocumentLink(href string) bool {
 	for _, r := range href {
 		if r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r) {
 			return false
 		}
 	}
 	if id, ok := strings.CutPrefix(href, "/api/assets/"); ok {
-		if !validUUID(id) {
-			return false
-		}
-		v.addAsset(id)
-		return true
+		return validUUID(id)
 	}
 	if id, ok := strings.CutPrefix(href, "#b-"); ok {
 		return validUUID(id)

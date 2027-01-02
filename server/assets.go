@@ -1,8 +1,6 @@
 package server
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"mime"
@@ -34,6 +32,10 @@ func (a *App) registerAssets(mux *http.ServeMux) {
 var assetType = regexp.MustCompile(`^[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+$`)
 
 func (a *App) uploadAsset(w http.ResponseWriter, r *http.Request) error {
+	c, err := newCreation(r, "asset", false)
+	if err != nil {
+		return err
+	}
 	mr, err := r.MultipartReader()
 	if err != nil {
 		return fail(400, "请选择附件")
@@ -50,58 +52,46 @@ func (a *App) uploadAsset(w http.ResponseWriter, r *http.Request) error {
 	if err != nil || !assetType.MatchString(kind) {
 		kind = "application/octet-stream"
 	}
-	staging := filepath.Join(a.assetDir, ".incoming")
-	if err := os.MkdirAll(staging, 0700); err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(staging, "upload-*")
+	stage, err := a.newStage()
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
-	digest := sha256.New()
-	size, err := io.Copy(io.MultiWriter(file, digest), io.LimitReader(part, a.maxUpload+1))
-	if err == nil && size <= a.maxUpload {
-		err = file.Sync()
-	}
-	closeErr := file.Close()
-	if size > a.maxUpload {
-		return fail(413, "文件超过大小限制")
-	}
+	defer stage.close()
+	ctx := r.Context()
+	var hint imageSize
+	f, err := stageAsset(ctx, stage.dir, part, name, kind, a.maxUpload, &hint)
 	if err != nil {
 		return err
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	if _, err = mr.NextPart(); err != io.EOF {
 		return fail(400, "每次仅可上传一个文件")
 	}
-	sha := hex.EncodeToString(digest.Sum(nil))
-	path := assetPath(a.assetDir, sha)
-	var id string
-	ctx := r.Context()
-	// Slow client streams do not consume a DB connection or hold up a backup.
+	if err = c.fingerprint(name, kind, f.SHA256); err != nil {
+		return err
+	}
+	c.id = f.ID
+	// Reading a slow upload never holds a database connection or backup lock.
 	err = a.write(ctx, func(tx pgx.Tx) error {
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		if replay, err := c.claim(ctx, tx); err != nil || replay {
 			return err
 		}
-		if err := os.Rename(file.Name(), path); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO assets(id,owner_id,name,mime,size,sha256) VALUES($1,$2,$3,$4,$5,$6)`, f.ID, c.owner, name, kind, f.Size, f.SHA256); err != nil {
 			return err
 		}
-		if err := syncDir(filepath.Dir(path)); err != nil {
-			return err
-		}
-		if err := syncDir(a.assetDir); err != nil {
-			return err
-		}
-		return tx.QueryRow(ctx, `INSERT INTO assets(owner_id,name,mime,size,sha256) VALUES($1,$2,$3,$4,$5) RETURNING id`, ownerID(r), name, kind, size, sha).Scan(&id)
+		return stage.publish(ctx, c.instance, []stagedAsset{f})
 	})
 	if err != nil {
 		return err
 	}
-	return respond(w, 201, M{"id": id, "name": name, "mime": kind})
+	stage.committed = true
+	// A replay returns the original ID. Layout hints never enter the fingerprint.
+	result := M{"id": c.id, "name": name, "mime": kind}
+	if hint.width > 0 && hint.height > 0 {
+		result["width"], result["height"] = hint.width, hint.height
+	}
+	return respond(w, 201, result)
 }
+
 func (a *App) getAsset(w http.ResponseWriter, r *http.Request) error {
 	var name, kind, sha string
 	var size int64

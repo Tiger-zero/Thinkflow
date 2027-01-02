@@ -2,7 +2,6 @@ import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { getSchema } from '@tiptap/core'
 import { manuscriptExtensions } from './editor/schema'
 import { assetId, isId, safeLink, writeMarkdown, type DocNode } from './markdown'
-import { uuid } from './uuid.js'
 
 export const MAX_PACKAGE = 128 * 1024 * 1024
 const MAX_DOC = 8 * 1024 * 1024
@@ -163,21 +162,24 @@ export function checkDoc(root: DocNode) {
   try { getSchema(manuscriptExtensions).nodeFromJSON(root).check() }
   catch { throw Error('正文不符合当前编辑器结构。') }
 }
-export async function openPackage(bytes:Uint8Array):Promise<ImportPackage> {
-  requireDigest()
+export async function openPackage(bytes:Uint8Array,{preview=false}={}):Promise<ImportPackage> {
+  if(!preview) requireDigest()
   if(bytes.length>MAX_PACKAGE) throw Error('图文包超过 128 MiB。')
   let sum=0
-  const names=new Set<string>()
+  const sizes=new Map<string,number>()
   const files=unzipSync(bytes,{filter:entry=>{
     const name=entry.name
-    if(names.has(name) || names.size>MAX_ASSETS+4 || (!assetPath.test(name) && !['document.json','document.md','index.html','manifest.json','assets/'].includes(name))) throw Error('包中出现重复、越界或不支持的文件路径。')
-    names.add(name)
+    if(sizes.has(name) || sizes.size>MAX_ASSETS+4 || (!assetPath.test(name) && !['document.json','document.md','index.html','manifest.json','assets/'].includes(name))) throw Error('包中出现重复、越界或不支持的文件路径。')
+    sizes.set(name,entry.originalSize)
     sum+=entry.originalSize
     if(entry.compression!==0 || entry.size!==entry.originalSize || sum>MAX_PACKAGE) throw Error('仅接受本应用导出的未压缩图文 ZIP，总容量最多 128 MiB。')
-    if((name==='document.json' || name==='manifest.json') && entry.originalSize>MAX_DOC) throw Error('正文或清单过大。')
-    return true
+    const json=name==='document.json' || name==='manifest.json'
+    if(json && entry.originalSize>MAX_DOC) throw Error('正文或清单过大。')
+    // The import form posts the original File. Leave attachment bytes in the
+    // archive for Go to verify, while still validating every directory entry.
+    return !preview || json
   }})
-  if(!files['manifest.json'] || !files['document.json'] || !files['index.html'] || !files['document.md']) throw Error('图文包缺少必需文件。')
+  if(!files['manifest.json'] || !files['document.json'] || !sizes.has('index.html') || !sizes.has('document.md')) throw Error('图文包缺少必需文件。')
   const m=JSON.parse(strFromU8(files['manifest.json'])) as Manifest
   if(m.format!=='new-level-document' || m.version!==1 || typeof m.title!=='string' || !m.title.trim() || !Array.isArray(m.assets) || m.assets.length>MAX_ASSETS || (m.pageId && !isId(m.pageId)) || !Array.isArray(m.externalLinks) || !Array.isArray(m.warnings) || [...m.externalLinks,...m.warnings].some(v=>typeof v!=='string')) throw Error('图文包清单格式不支持。')
   if(m.origin !== undefined) {
@@ -188,58 +190,26 @@ export async function openPackage(bytes:Uint8Array):Promise<ImportPackage> {
     } catch { /* Non-URLs cannot identify the exporting host. */ }
     if(!valid) throw Error('包中来源地址无效。')
   }
-  if(await digest(files['document.json'])!==m.documentSha256) throw Error('正文 SHA-256 校验失败。')
+  const sha256=/^[a-f0-9]{64}$/
+  if(!sha256.test(m.documentSha256) || (crypto.subtle && await digest(files['document.json'])!==m.documentSha256)) throw Error('正文 SHA-256 校验失败。')
   const ids=new Set<string>()
   for(const e of m.assets) {
-    if(!isId(e.id) || ids.has(e.id) || typeof e.name!=='string' || typeof e.mime!=='string' || e.path!=='assets/'+e.id+'.'+extFor(e.mime) || !Object.hasOwn(files,e.path)) throw Error('附件路径、格式或清单无效。')
-    const data=files[e.path]
-    if(e.size!==data.length || await digest(data)!==e.sha256) throw Error('附件校验失败：'+e.name)
+    if(!isId(e.id) || ids.has(e.id) || typeof e.name!=='string' || typeof e.mime!=='string' || e.path!=='assets/'+e.id+'.'+extFor(e.mime) || !sizes.has(e.path)) throw Error('附件路径、格式或清单无效。')
+    if(e.size!==sizes.get(e.path) || !sha256.test(e.sha256) ||
+        (!preview && (e.size!==files[e.path].length || await digest(files[e.path])!==e.sha256))) throw Error('附件校验失败：'+e.name)
     ids.add(e.id)
   }
-  if([...names].filter(n=>assetPath.test(n)).length!==ids.size) throw Error('存在未登记的附件文件。')
+  if([...sizes.keys()].filter(n=>assetPath.test(n)).length!==ids.size) throw Error('存在未登记的附件文件。')
   const doc:DocNode=JSON.parse(strFromU8(files['document.json']))
   checkDoc(doc)
+  const blockIds=new Set<string>()
   each(doc,n=>{
+    const blockId=n.attrs?.id
+    if(blockId!=null && !['doc','text','hardBreak'].includes(n.type)) {
+      if(!isId(blockId) || blockIds.has(blockId.toLowerCase())) throw Error('块 ID 无效或重复。')
+      blockIds.add(blockId.toLowerCase())
+    }
     if((n.type==='image' || n.type==='attachment') && !ids.has(assetId(n) || '')) throw Error('正文引用了缺失的附件。')
   })
   return {manifest:m,files,doc}
-}
-
-export async function importPackage(pkg:ImportPackage,upload:(file:File)=>Promise<string>,origin:string) {
-  const assets=new Map<string,string>()
-  const blockIds=new Map<string,string>()
-  const doc=structuredClone(pkg.doc)
-  each(doc,n=>{
-    if(n.type==='doc' || n.type==='text' || n.type==='hardBreak') return
-    const old=n.attrs?.id
-    if(old && (!isId(old) || blockIds.has(old))) throw Error('块 ID 无效或重复。')
-    const id=uuid()
-    if(old) blockIds.set(old,id)
-    n.attrs={...n.attrs,id}
-  })
-  for(const e of pkg.manifest.assets) {
-    const file=new File([bytesView(pkg.files[e.path])],e.name,{type:e.mime})
-    const id=await upload(file)
-    if(!isId(id)) throw Error('上传后附件 ID 无效。')
-    assets.set(e.id,id)
-  }
-  each(doc,n=>{
-    if(n.type==='image' || n.type==='attachment') {
-      const id=assets.get(assetId(n) || '')!
-      n.attrs={...n.attrs,assetId:id}
-      if(n.type==='image') n.attrs.src='/api/assets/'+id
-    }
-    if(n.marks) n.marks=n.marks.flatMap(m=>{
-      if(m.type!=='link') return [{type:m.type}]
-      const raw=normalizeHref(String(m.attrs?.href || ''),pkg.manifest.origin || origin)
-      let href=ownLink(raw,pkg.manifest.pageId)
-      if(href.startsWith('/p/') && pkg.manifest.origin && pkg.manifest.origin !== origin && /^https?:$/.test(new URL(pkg.manifest.origin).protocol)) href=new URL(href,pkg.manifest.origin).href
-      if(href.startsWith('#b-') && blockIds.has(href.slice(3))) href='#b-'+blockIds.get(href.slice(3))
-      const id=/^\/api\/assets\/([^/]+)$/.exec(href)?.[1]
-      if(id && assets.has(id)) href='/api/assets/'+assets.get(id)
-      if(href==='#document') href='#b-'+doc.content?.[0]?.attrs?.id
-      return safeLink(href) ? [{type:'link',attrs:{href}}] : []
-    })
-  })
-  return doc
 }

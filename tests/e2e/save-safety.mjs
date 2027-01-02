@@ -143,12 +143,21 @@ test('历史恢复已提交但回读失败时禁止编辑，重试只读取新�
 
 test('冲突另存期间继续输入，副本保留点击时快照，原草稿刷新后仍可另存', async t => {
   const { page, api, id, path, editor, button, ready, append, server } = await fixture(t, '初版')
-  await api(path + '/content', 'PUT', { baseVersion: 1, baseInstanceId: (await api(path)).instanceId, key: randomUUID(), doc: doc('另一窗口') })
+  const source = await api(path)
+  const copies = []
+  page.on('request', req => {
+    if (req.url().endsWith('/api/pages') && req.method() === 'POST') copies.push(req)
+  })
+  await api(path + '/content', 'PUT', { baseVersion: 1, baseInstanceId: source.instanceId, key: randomUUID(), doc: doc('另一窗口') })
   await append('草稿')
   const copy = button('将草稿另存为新页')
   const first = await pausePost(page, 'pages', () => copy.click(), () => append('新增内容'))
   await page.locator('button:disabled', { hasText: '将草稿另存为新页' }).waitFor({ state: 'hidden' })
   await server(['初版草稿'], 1, first.id)
+  const originalBlock = source.doc.content[0].attrs.id
+  assert.equal(copies[0].postDataJSON().copyFrom, id)
+  assert.equal(copies[0].postDataJSON().doc.content[0].attrs.id, originalBlock)
+  assert.notEqual((await api('pages/' + first.id)).doc.content[0].attrs.id, originalBlock)
   await server(['另一窗口'], 2)
   assert.equal(new URL(page.url()).pathname, '/p/' + id)
   assert.equal(await editor.textContent(), '初版草稿新增内容')
@@ -156,6 +165,19 @@ test('冲突另存期间继续输入，副本保留点击时快照，原草稿�
   await ready()
   assert.equal(await editor.textContent(), '初版草稿新增内容', '重新打开时未从 IndexedDB 找回新增文字')
 
+  let committed
+  await page.route('**/api/pages', async route => {
+    const response = await route.fetch()
+    assert.equal(response.status(), 201)
+    committed = await response.json()
+    await route.abort('failed')
+  }, { times: 1 })
+  await copy.click()
+  await page.getByRole('alert').filter({ hasText: '无法连接服务器' }).waitFor()
+  await server(['初版草稿新增内容'], 1, committed.id)
+  await page.reload()
+  await ready()
+  assert.equal(await editor.textContent(), '初版草稿新增内容')
   await page.route('**/api/pages/*', route => route.fulfill({
     status: 503, json: { message: '模拟副本读取失败' },
   }), { times: 1 })
@@ -182,6 +204,14 @@ test('冲突另存期间继续输入，副本保留点击时快照，原草稿�
     copy.click(),
   ])
   const finalCopy = await response.json()
+  const keys = copies.map(req => req.headers()['idempotency-key'])
+  assert.ok(keys.every(Boolean))
+  assert.equal(keys.length, 5)
+  assert.equal(keys[1], keys[2], '丢回执后刷新仍按同一份草稿重试')
+  assert.equal(keys[2], keys[3], '回读失败后刷新不得重复创建')
+  assert.equal(new Set(keys).size, 3, '正文改变后需使用新键')
+  assert.deepEqual((await api('pages')).filter(p => p.title === source.title + '（草稿副本）').map(p => p.id).sort(),
+    [first.id, committed.id, finalCopy.id].sort())
   await page.waitForURL('/p/' + finalCopy.id)
   await ready()
   await server(['初版草稿新增内容回读时修改'], 1, finalCopy.id)

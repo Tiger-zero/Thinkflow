@@ -41,7 +41,7 @@ const server = createServer(async (req, res) => {
       '/api/setup': { required: setup },
       '/api/me': { id: 'shell-test', username: 'shell-test' },
       '/api/pages': [fixture],
-      ['/api/pages/' + fixture.id]: { ...fixture, doc, outline: [] },
+      ['/api/pages/' + fixture.id]: { ...fixture, instanceId: '9832c5d8-fa44-4dfb-8e75-528ccdb4b4b2', doc, outline: [] },
     }[path]
     res.writeHead(payload ? 200 : 404, { 'content-type': 'application/json' })
     return res.end(JSON.stringify(payload || {}))
@@ -119,8 +119,28 @@ try {
       rev,
     )
     await page.locator('.tiptap').getByText('已访问的段落').waitFor()
+    const apiRequests = []
+    const record = req => {
+      const path = new URL(req.url()).pathname
+      if (path.startsWith('/api/')) apiRequests.push(req.method() + ' ' + path)
+    }
+    page.on('request', record)
     await page.getByRole('button', { name: '导入文件' }).click()
-    await page.getByRole('button', { name: '下载 Markdown' }).waitFor()
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: '下载 Markdown' }).click(),
+    ])
+    assert.equal(download.suggestedFilename(), fixture.title + '.md')
+    const buffer = await readFile(await download.path())
+    assert.match(buffer.toString(), /已访问的段落/)
+    await page.getByLabel('选择导入文件').setInputFiles({
+      name: download.suggestedFilename(), mimeType: 'text/markdown', buffer,
+    })
+    assert.equal(await page.locator('.exchange-preview blockquote').textContent(), '已访问的段落')
+    await page.getByRole('button', { name: '取消', exact: true }).click()
+    await page.locator('.exchange-preview').waitFor({ state: 'hidden' })
+    page.off('request', record)
+    assert.deepEqual(apiRequests, [], '离线首次打开、下载、预览和取消均不应请求服务器')
     await page.getByRole('button', { name: '关闭', exact: true }).click()
     if (rev === 'b') {
       await page.locator('.tiptap > p').click()
@@ -132,7 +152,7 @@ try {
     }
     await context.setOffline(false)
   }
-  console.log('PASS 仅 CSS 指纹改变时更新离线应用壳，离线可首次加载导入与导出、继续编辑和刷新草稿')
+  console.log('PASS 仅 CSS 指纹改变时更新离线应用壳，断网重载后可首次下载 Markdown、本机预览后取消、继续编辑和刷新草稿')
 } finally {
   await browser.close()
   await new Promise((r) => server.close(r))

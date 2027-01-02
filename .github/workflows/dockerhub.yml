@@ -23,7 +23,8 @@ on:
       - 'compose*.yaml'
       - '.github/workflows/dockerhub.yml'
       - '.github/scripts/smoke.sh'
-      - 'scripts/publish_image.py'
+      - 'cmd/publish-image/**'
+      - '!cmd/publish-image/*_test.go'
       - '!**/*.md'
 
 permissions:
@@ -72,17 +73,15 @@ jobs:
           done
           echo "$client" >> "$GITHUB_PATH"
       - run: npm test
-      - name: Run Go API, database and backup tests
+      - name: Test API, database, backups, Compose and release recovery
         run: |
           go mod verify
           go vet ./...
           go test -count=1 ./...
         env:
           TEST_DATABASE_URL: postgres://postgres:integration-test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
-      - name: Test release numbering and recovery
-        run: python3 -m unittest discover -s tests -p test_publish_image.py
       - name: Compare source, offline and public NAS deployments
-        run: python3 scripts/check_compose.py
+        run: go run ./cmd/check-compose
       - name: Check the backup panel and notification acknowledgements
         run: |
           npm run build
@@ -161,6 +160,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Build the release tool before registry login
+        run: go build -trimpath -o "$RUNNER_TEMP/publish-image" ./cmd/publish-image
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
         with:
           platforms: arm64
@@ -179,7 +184,8 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Publish or finish an interrupted release
-        run: python3 scripts/publish_image.py
+        run: |
+          "$RUNNER_TEMP/publish-image"
       - name: Pin the standalone Compose file to the published commit
         run: |
           image="$DOCKERHUB_IMAGE:sha-$GITHUB_SHA"

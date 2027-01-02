@@ -165,20 +165,25 @@ try {
   )
   const parentId = childURL.split('/').at(-1)
   const prefix = label + ' 排序 '
+  const ids = {}
   for (const letter of 'ABCD') {
     const result = await page.request.post('/api/pages', { data: { title: prefix + letter, parentId } })
     assert.equal(result.status(), 201)
+    ids[letter] = (await result.json()).id
   }
-  async function order(expected) {
+  async function order(expected, childrenOfB = '') {
     await page.waitForFunction(({ prefix, expected }) =>
       [...document.querySelectorAll('.ws-sidebar nav .ws-page-link')]
         .map(link => link.title).filter(title => title.startsWith(prefix))
         .map(title => title.slice(prefix.length)).join('') === expected,
-    { prefix, expected })
-    const siblings = (await (await page.request.get('/api/pages')).json())
-      .filter(p => p.parentId === parentId && !p.deletedAt)
-    assert.deepEqual(siblings.map(p => p.title), [...expected].map(letter => prefix + letter))
-    assert.deepEqual(siblings.map(p => p.position), [...expected].map((_, i) => i + 1))
+    { prefix, expected: expected.replace('B', 'B' + childrenOfB) })
+    const pages = await (await page.request.get('/api/pages')).json()
+    const siblings = pages.filter(p => p.parentId === parentId && !p.deletedAt)
+    const nested = pages.filter(p => p.parentId === ids.B && !p.deletedAt)
+    assert.deepEqual(siblings.map(p => p.id), [...expected].map(letter => ids[letter]))
+    assert.deepEqual(nested.map(p => p.id), [...childrenOfB].map(letter => ids[letter]))
+    // Moving to a different parent can leave gaps in the old sibling group.
+    if (!childrenOfB) assert.deepEqual(siblings.map(p => p.position), [...expected].map((_, i) => i + 1))
   }
   async function manage(letter, action) {
     const item = findRow(prefix + letter)
@@ -203,6 +208,100 @@ try {
   await page.reload()
   await order('ABCD')
   console.log('PASS 删除后重排再恢复，侧栏与数据库次序一致，上移一次只移动一位，刷新后仍保留')
+
+  async function drag(from, to, kind, status = 200) {
+    const source = findRow(prefix + from), target = findRow(prefix + to)
+    await source.evaluate(el => el.scrollIntoView({ block: 'center' }))
+    await source.hover()
+    const box = await target.boundingBox()
+    const x = box.x + box.width / 2
+    const y = box.y + box.height * ({ before: 0.15, inside: 0.5, after: 0.85 })[kind]
+    await page.mouse.down()
+    await page.mouse.move(x, y, { steps: 10 })
+    await page.mouse.move(x + 1, y)
+    await target.and(page.locator('.drop-' + kind)).waitFor()
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === 'PATCH' && r.url().endsWith('/api/pages/' + ids[from])),
+      page.mouse.up(),
+    ])
+    assert.equal(response.status(), status)
+    assert.deepEqual(response.request().postDataJSON(), { move: { kind, targetId: ids[to] } })
+  }
+  // A second client changes the order while this tab still displays ABCD.
+  assert.equal((await page.request.patch('/api/pages/' + ids.D, { data: { position: 0 } })).status(), 200)
+  await manage('B', '下移')
+  await order('DACB')
+  await drag('B', 'A', 'before')
+  await order('DBAC')
+  await drag('D', 'B', 'inside')
+  await order('BAC', 'D')
+  // C changed parents after the list loaded. Dropping after C should follow it.
+  assert.equal((await page.request.patch('/api/pages/' + ids.C, { data: { parentId: ids.B } })).status(), 200)
+  await drag('A', 'C', 'after')
+  await order('B', 'DCA')
+  await drag('D', 'B', 'before')
+  await order('DB', 'CA')
+  await page.reload()
+  await order('DB', 'CA')
+  assert.equal((await page.request.delete('/api/pages/' + ids.A)).status(), 200)
+  await drag('D', 'A', 'after', 404)
+  await page.getByRole('alert').filter({ has: page.getByRole('button', { name: '关闭提示' }) }).waitFor()
+  await order('DB', 'C')
+  assert.equal(page.url(), oldURL)
+  console.log('PASS 旧列表下移一步、拖到目标前后或内部、跨层级跟随目标、目标删除后提示并刷新')
+
+  // Lost acknowledgement and failed follow-up read are distinct. Neither
+  // should replay a one-step operation or replace the open editor.
+  const url = '**/api/pages/' + ids.D
+  let steps = 0
+  await context.route(url, async route => {
+    assert.equal(route.request().method(), 'PATCH')
+    assert.deepEqual(route.request().postDataJSON(), { move: { kind: 'down' } })
+    steps++
+    assert.equal((await route.fetch()).status(), 200)
+    await route.abort('failed')
+  })
+  await manage('D', '下移')
+  await page.getByText(/无法确认移动结果/).waitFor()
+  await order('BD', 'C')
+  assert.equal(steps, 1)
+  await context.unroute(url)
+  await context.route('**/api/pages', route => route.abort('failed'), { times: 1 })
+  await manage('D', '上移')
+  await page.getByText(/页面已移动，请重新加载/).waitFor()
+  assert.equal(page.url(), oldURL)
+  await page.reload()
+  await order('DB', 'C')
+  console.log('PASS 移动回执丢失时只发一次并重新核对顺序，移动后刷新失败时明确提示已提交')
+
+  await manage('D', '移动到…')
+  await page.getByLabel('上级页面').selectOption(ids.C)
+  assert.equal((await page.request.delete('/api/pages/' + ids.C)).status(), 200)
+  await page.getByRole('button', { name: '确定', exact: true }).click()
+  await page.getByText('父页面不可用', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('dialog').count(), 0)
+  await order('DB')
+
+  await findRow(prefix + 'D').locator('.ws-page-link').click()
+  await page.locator('.ws-doc-heading').getByText(prefix + 'D', { exact: true }).waitFor()
+  const content = '**/api/pages/' + ids.D + '/content'
+  await page.route(content, route => route.abort('failed'), { times: 1 })
+  await editor.click()
+  const draft = '移动中的本机草稿'
+  await page.keyboard.insertText(draft)
+  const retry = page.getByRole('button', { name: '重试保存' })
+  await retry.waitFor()
+  await drag('D', 'B', 'inside')
+  await order('B', 'D')
+  await page.locator('.ws-crumb .ws-parent').getByText(prefix + 'B', { exact: true }).waitFor()
+  assert.equal(await editor.innerText(), draft)
+  await retry.click()
+  await page.getByText('已保存到服务器', { exact: true }).waitFor()
+  const moved = await (await page.request.get('/api/pages/' + ids.D)).json()
+  assert.equal(moved.parentId, ids.B)
+  assert.equal(moved.version, 2)
+  assert.equal(moved.doc.content[0].content[0].text, draft)
+  console.log('PASS 选中的上级被删除时不误移根目录，携带本机草稿跨层级移动后仍可重试保存')
   assert.deepEqual(errors, [])
   console.log(
     'PASS 登录、新建、跨段保存、响应丢失后的幂等重试、改名原链接、子页移出与移入、专注模式、子树回收恢复、旧链接与历史恢复',

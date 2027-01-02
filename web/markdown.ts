@@ -31,9 +31,63 @@ export function textOf(n: DocNode): string {
   if (n.type === 'hardBreak') return '\n'
   return n.text ?? (n.content || []).map(textOf).join('')
 }
+const blockAnchor = /^<a id="b-([a-f\d-]+)"><\/a>$/i
+function parseGFM(source:string): Md {
+  return fromMarkdown(source, {extensions:[gfm()], mdastExtensions:[gfmFromMarkdown()]}) as Md
+}
+
+// A flat Thinkflow export alternates standalone anchors and blocks. Only
+// literal lines with no ASCII punctuation or escapes can bypass GFM. Both
+// paths share the usual block conversion, link remapping and schema checks.
+const literalLine = /^(?:(#{1,6}) )?([A-Za-z0-9\u0080-\uFFFF][ A-Za-z0-9\u0080-\uFFFF]*)$/
+function parseExport(source: string): Md | undefined {
+  if (!source.startsWith('<a id="b-')) return
+  // Two parts per block. An odd final part also rejects truncated splits.
+  const parts = source.split('\n\n', 2 * 50000 + 1)
+  if (parts.length % 2) return
+  const blocks: (Md | string)[] = []
+  const syntax: string[] = []
+  for (let i=0; i<parts.length; i+=2) {
+    const body = parts[i+1]
+    if (!isId(blockAnchor.exec(parts[i])?.[1]) || !body) return
+    const literal = literalLine.exec(body)
+    if (literal && !body.endsWith(' ')) {
+      const depth = literal[1]?.length
+      blocks.push({type:depth ? 'heading' : 'paragraph', depth, children:[txt(literal[2])]})
+    } else {
+      // Keep multiline prose, lists, quotes, HTML and code in the original
+      // parser. Only pipe tables in the export use multiple physical lines.
+      if (/\n[^|]/.test(body)) return
+      if (/^(?:[\s<>\x60~]|[-+*](?:\s|$)|\d{1,9}[.)](?:\s|$))/.test(body)) return
+      blocks.push(body)
+      syntax.push(body)
+    }
+  }
+  if (syntax.length===blocks.length) return
+  // Parse remaining constructs together. Require exactly one node per
+  // original boundary, otherwise fall back to the complete source.
+  const nodes = syntax.length ? parseGFM(syntax.join('\n\n')).children : []
+  if (!nodes || nodes.length!==syntax.length) return
+  const children: Md[] = []
+  let offset=0, next=0
+  for (const [i, block] of blocks.entries()) {
+    children.push({type:'html',value:parts[2*i]})
+    if (typeof block !== 'string') {
+      children.push(block)
+      continue
+    }
+    const n = nodes[next++]
+    if (n.position?.start.offset!==offset || !['paragraph','heading','table'].includes(n.type)) return
+    children.push(n)
+    offset += block.length+2
+  }
+  return {type:'root',children}
+}
+
 export function readMarkdown(input: string) {
   const warnings = new Set<string>()
-  const ast = fromMarkdown(input.replace(/^\uFEFF/, ''), {extensions:[gfm()], mdastExtensions:[gfmFromMarkdown()]}) as Md
+  const source=input.replace(/^\uFEFF/, '')
+  const ast=parseExport(source) ?? parseGFM(source)
   const defs = new Map<string, Md>()
   function gatherDefs(n: Md) {
     if (n.type === 'definition' && !defs.has(n.identifier)) defs.set(n.identifier, n)
@@ -76,6 +130,7 @@ export function readMarkdown(input: string) {
   function block(type: string, content: DocNode[], attrs = {}): DocNode {
     return {type, attrs:{...attrs,id:uuid()}, ...(content.length ? {content} : {})}
   }
+  let tableCells = 0
   function blocks(n: Md): DocNode[] {
     const c = n.children || []
     switch (n.type) {
@@ -117,7 +172,11 @@ export function readMarkdown(input: string) {
         return result
       }
       case 'table': {
-        const width = Math.max(...c.map(row=>(row.children || []).length))
+        const width = c.reduce((largest,row)=>Math.max(largest,row.children?.length || 0),0)
+        // Each padded cell becomes at least two editor blocks. Bound the
+        // rectangular expansion before allocating cells for ragged tables.
+        tableCells += width*c.length
+        if(tableCells>25000) throw Error('Markdown 表格展开后过大。')
         return [block('table',c.map((row,i)=>block('tableRow', Array.from({length:width},(_,j)=>block(i===0 ? 'tableHeader' : 'tableCell',[paragraph((row.children?.[j]?.children || []).flatMap(v=>inline(v)))])))))]
       }
       case 'thematicBreak': return [block('horizontalRule',[])]
@@ -132,7 +191,7 @@ export function readMarkdown(input: string) {
   for (const item of ast.children || []) {
     const rawHtml = item.type === 'html' ? item.value :
       item.type === 'paragraph' && item.children?.every(v=>v.type === 'html') ? item.children.map(v=>v.value).join('') : ''
-    const match = /^<a id="b-([a-f\d-]+)"><\/a>$/i.exec(rawHtml.trim())
+    const match = blockAnchor.exec(rawHtml.trim())
     if (match && isId(match[1])) {
       previousAnchor = match[1].toLowerCase()
       continue

@@ -13,6 +13,7 @@ export type Page = {
   position: number
 }
 export type Snapshot = Page & { instanceId: string; doc: Doc; outline?: { id: string; level: number; text: string }[] }
+export type NewPage = { title: string; parentId?: string | null; doc?: Doc; copyFrom?: string } | FormData
 export type User = { id: string; username: string }
 export const emptyDoc = (): Doc => ({ type: 'doc', content: [{ type: 'paragraph' }] })
 export class HttpError extends Error {
@@ -23,13 +24,16 @@ export class HttpError extends Error {
     super(data.message || data.error || '请求失败（' + status + '）')
   }
 }
-export async function api<T = any>(path: string, method = 'GET', data?: any): Promise<T> {
+export async function api<T = any>(path: string, method = 'GET', data?: any, key?: string): Promise<T> {
   const file = data instanceof FormData
+  const headers: Record<string, string> = {}
+  if (data !== undefined && !file) headers['Content-Type'] = 'application/json'
+  if (key) headers['Idempotency-Key'] = key
   const response = await fetch('/api/' + path, {
     method,
     cache: 'no-store',
     credentials: 'same-origin',
-    headers: data !== undefined && !file ? { 'Content-Type': 'application/json' } : undefined,
+    headers,
     body: data === undefined ? undefined : file ? data : JSON.stringify(data),
   })
   if (!response.ok) throw new HttpError(response.status, (await response.json().catch(() => null)) ?? {})
@@ -154,6 +158,7 @@ export interface Draft {
   version: number
   seq: number
   pending?: Pending
+  copy?: { seq: number; title: string; parentId: string | null; key: string }
   at: number
   session: string
   title: string
@@ -170,6 +175,7 @@ export class Writer {
   status: string
   dirty: boolean
   pending?: Pending
+  private copy?: Draft['copy']
   conflict?: Conflict
   error = ''
   storageError = ''
@@ -253,6 +259,7 @@ export class Writer {
     this.baseInstanceId = draft ? draft.baseInstanceId : page.instanceId
     this.seq = draft?.seq ?? 0
     this.pending = draft?.pending
+    this.copy = draft?.copy
     this.dirty = !!draft
     this.status = draft ? '草稿已存本机' : '已保存到服务器'
     this.draftPrefix = 'thinkflow/' + user.id + '/draft/' + page.id + '/'
@@ -264,6 +271,17 @@ export class Writer {
   async others() {
     return (await list<Draft>(this.draftPrefix)).filter((x) => x.session !== this.session).sort((a, b) => b.at - a.at)
   }
+  async copyRequest() {
+    const { doc, seq } = this
+    const { title, parentId, id } = this.page
+    if (this.copy?.seq !== seq || this.copy.title !== title || this.copy.parentId !== parentId)
+      this.copy = { seq, title, parentId, key: uuid() }
+    const { key } = this.copy
+    // Persist the key before sending. A reload after a lost receipt can retry
+    // this exact snapshot even if an earlier save request is also pending.
+    await this.write([[this.key, this.draft()]])
+    return { key, body: { title: title + '（草稿副本）', parentId, doc, copyFrom: id } }
+  }
   private draft(): Draft {
     return {
       doc: this.doc,
@@ -271,6 +289,7 @@ export class Writer {
       baseInstanceId: this.baseInstanceId,
       seq: this.seq,
       pending: this.pending,
+      copy: this.copy,
       at: Date.now(),
       session: this.session,
       lockProtected: !!navigator.locks,
@@ -452,30 +471,4 @@ export class Writer {
     this.stop()
     await deletion
   }
-}
-export function copyDoc(doc: Doc, sourcePage?: string): Doc {
-  const result = structuredClone(doc)
-  const ids = new Map<string, string>()
-  function walk(node: any, visit: (node: any) => void) {
-    visit(node)
-    node.content?.forEach((c: any) => walk(c, visit))
-  }
-  walk(result, (n) => {
-    if (n.attrs?.id) {
-      const id = uuid()
-      ids.set(n.attrs.id, id)
-      n.attrs.id = id
-    }
-  })
-  walk(result, (n) => {
-    for (const m of n.marks || []) {
-      if (m.type !== 'link') continue
-      const href = m.attrs?.href
-      if (typeof href !== 'string') continue
-      const match = href.match(/^(?:\/p\/([^/#]+))?#b-([\w-]+)$/)
-      if (match && (!match[1] || match[1] === sourcePage) && ids.has(match[2]))
-        m.attrs.href = '#b-' + ids.get(match[2])
-    }
-  })
-  return result
 }

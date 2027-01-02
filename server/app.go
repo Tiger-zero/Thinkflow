@@ -26,7 +26,7 @@ type App struct {
 	redis                                    *redis.Client
 	databaseURL, assetDir, backupDir, origin string
 	maxUpload                                int64
-	writes                                   chan struct{}
+	writes, exports, imports                 chan struct{}
 	limits                                   rateLimits
 	passwords                                chan struct{}
 }
@@ -66,7 +66,13 @@ func newApp(ctx context.Context, dsn string) (*App, error) {
 		pool.Close()
 		return nil, err
 	}
-	return &App{db: pool, databaseURL: dsn, writes: make(chan struct{}, cfg.MaxConns-2), passwords: make(chan struct{}, 2), maxUpload: 50 << 20}, nil
+	return &App{
+		db: pool, databaseURL: dsn, maxUpload: 50 << 20,
+		writes:    make(chan struct{}, cfg.MaxConns-2),
+		passwords: make(chan struct{}, 2),
+		exports:   make(chan struct{}, 2),
+		imports:   make(chan struct{}, 2),
+	}, nil
 }
 
 func (a *App) write(ctx context.Context, fn func(pgx.Tx) error) error {
@@ -83,7 +89,9 @@ func (a *App) transact(ctx context.Context, lock string, fn func(pgx.Tx) error) 
 		return ctx.Err()
 	}
 	defer func() { <-a.writes }()
-	return pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
+	// Receipt replay and file cleanup must see transactions that committed
+	// while waiting for their lock, even with a stricter session default.
+	return pgx.BeginTxFunc(ctx, a.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, lock); err != nil {
 			return err
 		}
@@ -194,6 +202,9 @@ func (a *App) serve(ctx context.Context, web fs.FS) error {
 		cfg.ContextTimeoutEnabled = true
 		a.redis = redis.NewClient(cfg)
 		defer a.redis.Close()
+	}
+	if err := a.recoverStages(ctx); err != nil {
+		return err
 	}
 	if err := a.initializeSetup(ctx); err != nil {
 		return err

@@ -12,16 +12,17 @@ import BackupNotice from './BackupNotice'
 import { Tool } from './Controls'
 import Dialog, { type Modal } from './Dialog'
 import { feature } from './feature'
-import Sidebar from './Sidebar'
+import Sidebar, { type PageMove } from './Sidebar'
 import {
   api,
-  copyDoc,
+  HttpError,
+  uuid,
   list,
   read,
   store,
   Writer,
-  type Doc,
   type Draft,
+  type NewPage,
   type Page,
   type Snapshot,
   type User,
@@ -66,10 +67,12 @@ function readIds(key: string) {
     return []
   }
 }
-async function upload(file: File) {
+async function upload(file: File, key: string) {
   const data = new FormData()
   data.append('file', file)
-  return api('assets', 'POST', data)
+  const asset = await api('assets', 'POST', data, key)
+  if (!asset?.id || !asset.name || !asset.mime) throw new Error('未收到完整的附件信息，请重试上传。')
+  return asset
 }
 
 const noWriter = () => () => {}
@@ -194,7 +197,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
     setMenu('')
     setModal(undefined)
   }
-  async function pagesList() {
+  async function pagesList(allowCached = true) {
     const key = user.id + '/pages'
     try {
       const all = await api<Page[]>('pages')
@@ -202,11 +205,34 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
       await store([[key, all]]).catch(() => {})
       return all
     } catch (e) {
-      if (!(e instanceof TypeError)) throw e
+      if (!allowCached || !(e instanceof TypeError)) throw e
       const all = (await read<Page[]>(key)) || []
       setPages(all)
       return all
     }
+  }
+  async function movePage(id: string, body: PageMove) {
+    // A lost response may hide a committed step. Refresh without replaying it
+    // or treating an old offline snapshot as confirmation of the new order.
+    let failure: Error | undefined
+    try {
+      await api('pages/' + id, 'PATCH', body)
+    } catch (e) {
+      failure = e instanceof HttpError ? e : new Error('无法确认移动结果，请核对页面树后再操作。')
+    }
+    let all: Page[]
+    try {
+      all = await pagesList(false)
+    } catch {
+      throw new Error(failure ? failure.message + ' 页面树未能刷新。' : '页面已移动，请重新加载以查看最新顺序。')
+    }
+    for (const page of all) {
+      const writer = writers.current.get(page.id)
+      if (writer && !page.deletedAt) {
+        writer.page = { ...writer.page, parentId: page.parentId, position: page.position }
+      }
+    }
+    if (failure) throw failure
   }
   async function open(
     id: string, block?: string, mode: 'push' | 'replace' | 'pop' = 'push',
@@ -411,20 +437,33 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
     addEventListener('pointerdown', handler)
     return () => removeEventListener('pointerdown', handler)
   }, [menu])
+  const newPage = useRef<{ title: string; key: string } | null>(null)
   const manage = (type: Modal['type'], page?: Page, parentId?: string) => {
+    if (type === 'new') newPage.current = null
     setMenu('')
     setModal({ type, page, parentId })
     setError('')
   }
-  async function createPage(title: string, doc?: Doc, parentId?: string) {
-    const page = await api<{ id: string }>('pages', 'POST', { title, parentId: parentId || null, ...(doc ? { doc } : {}) })
-    await pagesList()
+  const created = useRef<{ key: string; id: string } | null>(null)
+  async function createPage(body: NewPage, key: string) {
+    const path = body instanceof FormData ? (body.has('preview') ? 'pages/import.md' : 'pages/import') : 'pages'
+    const page = await api<Pick<Snapshot, 'id' | 'version' | 'instanceId'>>(path, 'POST', body, key)
+    if (!page?.id || !page.instanceId || page.version !== 1) throw new Error('未收到完整的创建结果，请重试。')
     return page.id
   }
-  async function create(title: string, doc?: Doc, parentId?: string) {
-    const id = await createPage(title, doc, parentId)
+  async function create(body: NewPage, key: string) {
+    // A successful POST may be followed by a failed list or page read. Keep
+    // the preview and retry the reads without uploading a large archive again.
+    const id = created.current?.key === key ? created.current.id : await createPage(body, key)
+    created.current = { key, id }
+    try {
+      await pagesList()
+      if (!(await open(id))) throw new Error()
+    } catch {
+      throw new Error('页面已创建，暂时无法打开。请在这里重试，或从页面列表打开。')
+    }
+    created.current = null
     close()
-    await open(id)
   }
   async function formSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
@@ -434,18 +473,24 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
     await actionable(async () => {
       if (modal?.type === 'new') {
         if (!title) throw new Error('请输入页面名称')
-        await create(title, undefined, modal.parentId)
+        if (newPage.current?.title !== title) newPage.current = { title, key: uuid() }
+        await create({ title, parentId: modal.parentId || null }, newPage.current.key)
         return
       }
       if (!p) return
       if (modal?.type === 'delete') await api('pages/' + p.id, 'DELETE')
-      if (modal?.type === 'rename' || modal?.type === 'move') {
-        if (modal.type === 'rename' && !title) throw new Error('请输入页面名称')
-        await api(
-          'pages/' + p.id,
-          'PATCH',
-          modal.type === 'rename' ? { title } : { parentId: form.get('parentId') || null },
-        )
+      if (modal?.type === 'move') {
+        const parent = form.get('parentId')
+        if (typeof parent !== 'string') throw new Error('请选择上级页面')
+        // A refresh can remove the selected option and silently select root.
+        // Always ask for a fresh choice after a failed move.
+        close()
+        await movePage(p.id, { parentId: parent || null })
+        return
+      }
+      if (modal?.type === 'rename') {
+        if (!title) throw new Error('请输入页面名称')
+        await api('pages/' + p.id, 'PATCH', { title })
       }
       const all = await pagesList()
       close()
@@ -483,7 +528,9 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
   }
   async function saveConflictCopy(w: Writer) {
     const seq = w.seq, navigation = request.current
-    const copyId = await createPage(w.page.title + '（草稿副本）', copyDoc(w.doc, w.page.id), w.page.parentId || undefined)
+    const { body, key } = await w.copyRequest()
+    const copyId = await createPage(body, key)
+    await pagesList()
     if (navigation !== request.current || activeRef.current !== w) return
     close()
     // The source stays editable during both the POST and the subsequent read.
@@ -567,7 +614,7 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
         user={user} livePages={livePages} current={current} recent={recent}
         mobile={mobile} hidden={focus || leftClosed} menu={menu} busy={busy}
         setMenu={setMenu} closeMobile={() => setMobileNav(false)}
-        open={open} manage={manage} ancestors={ancestors} actionable={actionable} pagesList={pagesList}
+        open={open} manage={manage} ancestors={ancestors} actionable={actionable} movePage={movePage}
       />
       <BackupNotice />
       <div className="ws-main">
@@ -903,7 +950,10 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
                   <button
                     disabled={busy}
                     onClick={() =>
-                      actionable(() => create(d.title + '（找回的草稿）', copyDoc(d.doc, active.page.id)))
+                      actionable(() => create(
+                        { title: d.title + '（找回的草稿）', doc: d.doc, copyFrom: active.page.id },
+                        'recover-' + d.session + '-' + d.seq,
+                      ))
                     }
                   >
                     另存为新页
@@ -968,10 +1018,8 @@ export default function Workspace({ user, signout }: { user: User; signout: () =
           )}
           {modal.type === 'exchange' && (
             <Exchange
-              pageId={active?.page.id}
-              doc={active?.doc}
-              title={active?.page.title || '我的文档'}
-              onImport={(doc, title) => create(title, doc)}
+              writer={active}
+              onImport={create}
             />
           )}
         </Dialog>

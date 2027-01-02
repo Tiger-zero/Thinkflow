@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { api, type Page, type User } from './data'
+import type { Page, User } from './data'
 import { Brand, Tool } from './Controls'
 import { Icon, PageIcon } from './icons'
 import type { Modal } from './Dialog'
@@ -27,6 +27,11 @@ function PageMenu({ children }: { children: ReactNode }) {
   return <div ref={ref} className="ws-menu">{children}</div>
 }
 
+type DropZone = 'before' | 'inside' | 'after'
+export type PageMove =
+  | { move: { kind: 'up' | 'down' } | { kind: DropZone; targetId: string } }
+  | { parentId: string | null }
+
 type Props = {
   user: User
   livePages: Page[]
@@ -42,12 +47,12 @@ type Props = {
   manage: (type: Modal['type'], page?: Page, parentId?: string) => void
   ancestors: (page: Page) => Page[]
   actionable: (fn: () => Promise<void>) => Promise<void>
-  pagesList: () => Promise<Page[]>
+  movePage: (id: string, body: PageMove) => Promise<void>
 }
 
 export default function Sidebar({
   user, livePages, current, recent, mobile, hidden, menu, busy, setMenu,
-  closeMobile, open, manage, ancestors, actionable, pagesList,
+  closeMobile, open, manage, ancestors, actionable, movePage,
 }: Props) {
   const [showPages, setShowPages] = useState(true)
   const [collapsed, setCollapsed] = useState<string[]>(() => {
@@ -56,9 +61,9 @@ export default function Sidebar({
   })
   const selectedRow = useRef<HTMLDivElement>(null)
   const dragged = useRef<string | undefined>(undefined)
-  const [drop, setDrop] = useState<{ id: string; zone: 'before' | 'inside' | 'after' }>()
+  const [drop, setDrop] = useState<{ id: string; zone: DropZone }>()
 
-  // Preserve the API's (position, id) order for both display and moves, even
+  // Preserve the API's (position, id) order for display, even
   // if an older database has multiple pages in the same slot.
   const childrenByParent = useMemo(() => {
     const groups = new Map<string | null, Page[]>()
@@ -81,17 +86,10 @@ export default function Sidebar({
     setCollapsed(ids)
     localStorage.setItem('thinkflow/' + user.id + '/collapsed', JSON.stringify(ids))
   }
-  async function moveTree(source: Page, target: Page, zone: 'before' | 'after' | 'inside') {
+  async function moveTree(source: Page, target: Page, zone: DropZone) {
     if (source.id === target.id || ancestors(target).some((p) => p.id === source.id)) return
-    const parentId = zone === 'inside' ? target.id : target.parentId
-    const siblings = (childrenByParent.get(parentId) || []).filter(p => p.id !== source.id)
-    const position =
-      zone === 'inside'
-        ? siblings.length
-        : siblings.findIndex((p) => p.id === target.id) + Number(zone === 'after')
-    await api('pages/' + source.id, 'PATCH', { parentId, position })
+    await movePage(source.id, { move: { kind: zone, targetId: target.id } })
     if (zone === 'inside') saveCollapsed(collapsed.filter((id) => id !== target.id))
-    await pagesList()
   }
   function tree(parent: string | null, depth = 0): ReactNode {
     const siblings = childrenByParent.get(parent) || []
@@ -178,7 +176,7 @@ export default function Sidebar({
                   disabled={busy || order === 0}
                   onClick={() => {
                     setMenu('')
-                    void actionable(() => moveTree(p, siblings[order - 1], 'before'))
+                    void actionable(() => movePage(p.id, { move: { kind: 'up' } }))
                   }}
                 >
                   <Icon name="up" />上移
@@ -187,7 +185,7 @@ export default function Sidebar({
                   disabled={busy || order === siblings.length - 1}
                   onClick={() => {
                     setMenu('')
-                    void actionable(() => moveTree(p, siblings[order + 1], 'after'))
+                    void actionable(() => movePage(p.id, { move: { kind: 'down' } }))
                   }}
                 >
                   <Icon name="down" />下移

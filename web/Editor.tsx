@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { EditorContent, useEditor, useEditorState, type Editor as TiptapEditor } from '@tiptap/react'
 import { Fragment, type Node as PMNode } from '@tiptap/pm/model'
 import { uuid } from './data'
@@ -20,8 +20,12 @@ interface Props {
   initialOutline?: {id:string, level:number, text:string}[],
   content: any, readOnly?: boolean, jump?: {id: string, seq: number},
   onChange: (patch: BlockEdit, before: PMNode, after: PMNode) => void
-  onUpload: (file: File) => Promise<{id: string, name: string, mime: string}>
+  onUpload: (file: File, key: string) => Promise<{id: string, name: string, mime: string, width?: number, height?: number}>
 }
+function validDimension(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
 interface Point { x: number, y: number }
 interface Menu extends Point { kind: 'slash' | 'plus' | 'toolbar', query: string, start: number, selected: number, anchor?: string }
 interface Gutter { id: string, top: number }
@@ -75,7 +79,7 @@ function Editor(props: Props) {
   const [blockMenu, setBlockMenu] = useState<(Point & { id: string }) | null>(null)
   const [menu, reactSetMenu] = useState<Menu | null>(null)
   const menuRef = useRef<Menu | null>(null)
-  const setMenu = (value: Menu | null) => { menuRef.current = value; reactSetMenu(value) }
+  const setMenu = useCallback((value: Menu | null) => { menuRef.current = value; reactSetMenu(value) }, [])
   const [floating, setFloating] = useState<Point | null>(null)
   const [link, setLink] = useState<string | null>(null)
   const [notice, setNotice] = useState<ReactNode>('')
@@ -104,7 +108,7 @@ function Editor(props: Props) {
     content: props.content ?? {type:'doc', content:[{type:'paragraph'}]},
     editable: !readOnly,
     shouldRerenderOnTransaction: false,
-    editorProps: {
+    editorProps: useMemo(() => ({
       // Leave room for the sticky bar when moving the caret up with the keyboard.
       scrollThreshold: { top: 76, bottom: 5, left: 0, right: 0 },
       scrollMargin: { top: 84, bottom: 12, left: 0, right: 0 },
@@ -129,7 +133,7 @@ function Editor(props: Props) {
         actions.current.fileDrop(files,view.posAtCoords({left:e.clientX,top:e.clientY})?.pos ?? view.state.selection.from)
         return true
       },
-    },
+    }), [setMenu]),
     onFocus({editor}) { actions.current.update(editor.view) },
     onTransaction({editor, transaction}) {
       if (transaction.selectionSet || transaction.docChanged) actions.current.update(editor.view)
@@ -200,10 +204,14 @@ function Editor(props: Props) {
     if (!typed.startsWith('/')) dismissedSlash.current = ''
   }
   actions.current.update = refreshSelection
+  // The outline can render before Tiptap mounts. Keep its row callbacks stable.
+  const editorRef = useRef<TiptapEditor | null>(null)
   useLayoutEffect(() => {
     alive.current = true
+    editorRef.current = editor
     return () => {
       alive.current = false
+      editorRef.current = null
       cancelAnimationFrame(gutterFrame.current)
       gutterFrame.current = 0
     }
@@ -230,9 +238,10 @@ function Editor(props: Props) {
   }, [editor, readOnly])
   const saveFolds = useCallback((ids:Set<string>) => {
     setFolded(ids)
-    if (editor) applyFold(editor.view,ids)
+    const current = editorRef.current
+    if (current && !current.isDestroyed) applyFold(current.view,ids)
     try { localStorage.setItem('thinkflow-folds:'+pageKey(),JSON.stringify([...ids])) } catch { /* Folding remains available for this session. */ }
-  }, [editor])
+  }, [])
   function jumpTo(id:string, writeHash:boolean, focus = true) {
     if (!editor || editor.isDestroyed) return
     const {view} = editor, pos = blockOffset(view.state.doc,id)
@@ -313,8 +322,9 @@ function Editor(props: Props) {
     saveFolds(ids)
   }, [folded, saveFolds])
   const move = useCallback((source:string,target:string,after:boolean) => {
-    if (editor && moveSection(editor.view,source,target,after)) jump(source)
-  }, [editor, jump])
+    const current = editorRef.current
+    if (current && !current.isDestroyed && moveSection(current.view,source,target,after)) jump(source)
+  }, [jump])
   function openFiles(kind:'image'|'attachment',at:number) {
     fileKind.current=kind; uploadAt.current=at
     if (uploader.current) { uploader.current.accept = kind==='image' ? 'image/png,image/jpeg,image/webp,image/gif,image/avif' : ''; uploader.current.click() }
@@ -356,10 +366,13 @@ function Editor(props: Props) {
       }
     }
     if (!active()) return
-    const asset = await propsRef.current.onUpload(p.file)
+    const asset = await propsRef.current.onUpload(p.file,p.id)
     const isImage = p.kind === 'image' && /^image\/(png|jpeg|webp|gif|avif)$/i.test(asset.mime)
     let dimensions: {width:number, height:number} | undefined
-    if (isImage && typeof createImageBitmap === 'function') {
+    // Older servers and formats with uncertain orientation omit the size hint.
+    if (isImage && validDimension(asset.width) && validDimension(asset.height)) {
+      dimensions = {width:asset.width, height:asset.height}
+    } else if (isImage && typeof createImageBitmap === 'function') {
       try {
         const bitmap = await createImageBitmap(p.file)
         dimensions = {width:bitmap.width, height:bitmap.height}

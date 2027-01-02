@@ -132,6 +132,10 @@ func (a *App) routes(web fs.FS) http.Handler {
 			switch r.URL.Path {
 			case "/api/setup", "/api/login":
 				limit = 8192
+			case markdownImportPath:
+				limit = maxMarkdownSize + (1 << 20)
+			case "/api/pages/import":
+				limit = maxPortableSize + (1 << 20)
 			case "/api/assets":
 				limit = a.maxUpload + (1 << 20)
 			}

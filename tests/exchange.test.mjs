@@ -18,7 +18,7 @@ const server=await createServer({configFile:false,logLevel:'silent',server:{midd
 after(()=>server.close())
 const {validHref}=await server.ssrLoadModule('/web/editor/schema.ts')
 const {readMarkdown,writeMarkdown,textOf}=await server.ssrLoadModule('/web/markdown.ts')
-const {checkDoc,pageMarkdown,makePackage,openPackage,importPackage}=await server.ssrLoadModule('/web/portable.ts')
+const {checkDoc,pageMarkdown,makePackage,openPackage}=await server.ssrLoadModule('/web/portable.ts')
 const id=()=>crypto.randomUUID()
 const text=(s,marks=[])=>({type:'text',text:s,marks})
 const block=(type,content=[],attrs={})=>({type,content,attrs:{id:id(),...attrs}})
@@ -119,7 +119,7 @@ test('Markdown 重新导入时仅重写同源本页块链接，跨页和跨站�
   for(const node of formatted.doc.content[1].content)
     assert.equal(node.marks[0].attrs.href,'#b-'+formatted.doc.content[0].attrs.id)
 })
-test('ZIP 离线资源、HTML 转义、哈希及重新导入时的块和附件映射',async()=>{
+test('ZIP 预览检查离线资源、HTML 转义、哈希及原始块和附件引用',async()=>{
   const pid=id(),aid=id(),other=id()
   const head=block('heading',[text('电控盒安装')],{level:2})
   const href='/p/'+pid+'#b-'+head.attrs.id
@@ -139,15 +139,93 @@ test('ZIP 离线资源、HTML 转义、哈希及重新导入时的块和附件�
   assert.deepEqual(pkg.files[imgSource],png)
   assert.ok(markdown.includes(imgSource))
   assert.deepEqual(pkg.manifest.externalLinks,['/p/'+other])
-  const newid=id()
-  const imported=await importPackage(pkg,async file=>{assert.deepEqual(new Uint8Array(await file.arrayBuffer()),png);return newid},'https://new.example')
-  assert.equal(imported.content[1].attrs.src,'/api/assets/'+newid)
-  assert.equal(imported.content[3].attrs.assetId,newid)
-  assert.notEqual(imported.content[0].attrs.id,head.attrs.id)
-  assert.equal(imported.content[2].content[0].marks[0].attrs.href,'#b-'+imported.content[0].attrs.id)
+  assert.deepEqual(pkg.doc,doc)
   const bad=unzipSync(zip)
   bad[imgSource]=strToU8('corrupt')
   await assert.rejects(openPackage(zipSync(bad,{level:0})),/校验失败/)
   bad['..\/invalid']=strToU8('')
   await assert.rejects(openPackage(zipSync(bad,{level:0})),/不支持的文件路径/)
+})
+
+test('ZIP 预览在确认导入前拒绝重复的块 ID',async()=>{
+  const paragraph=block('paragraph',[text('重复')])
+  const {zip}=await makePackage({type:'doc',content:[paragraph,paragraph]},'重复块',id(),null,'https://nas.example')
+  await assert.rejects(openPackage(zip),/块 ID/)
+})
+
+test('导入预览只解出清单与正文，仍校验正文哈希及附件的路径和大小',async()=>{
+  const aid=id()
+  const doc={type:'doc',content:[block('attachment',[],{assetId:aid,name:'手册.pdf'})]}
+  const {zip}=await makePackage(doc,'手册',id(),async()=>({data:strToU8('data'),mime:'application/pdf'}),'https://nas.example')
+  const files=unzipSync(zip)
+  const path='assets/'+aid+'.pdf'
+  files[path][0]^=1
+  const damaged=zipSync(files,{level:0})
+  await assert.rejects(openPackage(damaged),/附件校验失败/)
+  const preview=await openPackage(damaged,{preview:true})
+  assert.deepEqual(Object.keys(preview.files).sort(),['document.json','manifest.json'])
+  assert.deepEqual(preview.doc,doc)
+  const check=archive=>openPackage(zipSync(archive,{level:0}),{preview:true})
+  await assert.rejects(check({...files,'document.json':strToU8(JSON.stringify(doc)+' ')}),/正文 SHA-256 校验失败/)
+  await assert.rejects(check({...files,[path]:strToU8('wrong size')}),/附件校验失败/)
+  delete files[path]
+  await assert.rejects(check(files),/附件路径/)
+})
+
+test('Markdown 本机预览在扩展不齐整的表格前限制总单元格数',()=>{
+  const grid='a|'.repeat(300)+'\n'+'-|'.repeat(300)+'\n'+'a|\n'.repeat(100)
+  assert.throws(()=>readMarkdown(grid),/表格/)
+})
+
+test('带锚点的导出文件保留定位和格式，复杂 Markdown 继续遵守原有块边界',()=>{
+  const ids=Array.from({length:6},id)
+  const anchor=i=>'<a id="b-'+ids[i]+'"></a>'
+  const entry=(i,s)=>anchor(i)+'\n\n'+s
+  const source=[
+    entry(0,'## 目录'),entry(1,'[跳转](#b-'+ids[3]+') 与 **重点**'),
+    entry(2,'| A | B |\n| --- | --- |\n| 甲 | 乙 |'),entry(3,'末尾'),
+  ].join('\n\n')+'\n'
+  const result=readMarkdown(source)
+  assert.deepEqual(result.doc.content.map(n=>n.type),['heading','paragraph','table','paragraph'])
+  const nodes=result.doc.content
+  assert.equal(nodes[1].content[0].marks[0].attrs.href,'#b-'+nodes[3].attrs.id)
+  assert.equal(nodes[1].content.at(-1).marks[0].type,'bold')
+  assert.equal(textOf(nodes[2]),'AB甲乙')
+  assert.deepEqual(result.warnings,[])
+  // A blank line between two lists does not in itself prevent their merger.
+  for(const marker of ['- 项目','1. 项目']) {
+    const lists=readMarkdown([entry(0,marker),entry(1,marker),entry(2,'[返回](#b-'+ids[1]+')')].join('\n\n')).doc.content
+    assert.equal(lists.length,3)
+    assert.equal(lists[2].content[0].marks[0].attrs.href,'#b-'+lists[1].attrs.id)
+  }
+  const literal=entry(0,'~~~\n\n'+entry(1,'文字\n~~~'))
+  assert.equal(textOf(readMarkdown(literal).doc),'\n'+anchor(1)+'\n\n文字')
+  const mixed=entry(0,'[链接][def]')+'\n\n[def]: https://example.org\n\n'+entry(1,'文本')
+  assert.equal(readMarkdown(mixed).doc.content[0].content[0].marks[0].attrs.href,'https://example.org')
+  const raw=entry(0,'<script>\n\n'+entry(1,'隐藏\n</script>'))+'\n\n'+entry(2,'显示')
+  assert.equal(textOf(readMarkdown(raw).doc),'显示')
+})
+
+test('Markdown 加速预览与整篇 GFM 解析结果相同，包括不带格式的中文正文和边界语法',()=>{
+  const tags=Array.from({length:6},()=>'<a id="b-'+id()+'"></a>')
+  const compare = (source) => {
+    const normalized = input => {
+      const result=readMarkdown(input)
+      checkDoc(result.doc)
+      return JSON.stringify(result,(key,value)=>key==='id'?undefined:value)
+    }
+    // A leading blank line is semantically neutral and bypasses parseExport.
+    assert.equal(normalized(source),normalized('\n'+source),source.slice(0,200))
+  }
+  const cases=['# 中文标题','## 第1章　说明','### Notes 中文','中文，English 123。','正文🚄','第 1 行\n第 2 行',
+    '中文  ','# 标题 ###','##   说明','## 章节 *强调*','www.example.org','a@example.org','&amp; 字符实体',
+    '\\*转义\\*','> 引用','* 列表','- [x] 待办','---','    缩进代码','~~~js\nconst a = 2\n~~~',
+    '\`行内代码\`','[示例](https://example.org)','<b>原始标签</b>','| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |']
+  for(const item of cases) {
+    compare([tags[0],'# 目录',tags[1],item,tags[2],'尾段',tags[3],'**末尾**'].join('\n\n')+'\n')
+  }
+  compare([tags[0],'## 标题',tags[1],'中文正文。',tags[2],'English 012'].join('\n\n'))
+  compare([tags[0],'正文！\n## 第二节\n正文！'].join('\n\n'))
+  compare('<a id="b-dead"></a>\n\n标题')
+  compare([tags[0],'首段',tags[1],'末段'].join('\r\n\r\n'))
 })
